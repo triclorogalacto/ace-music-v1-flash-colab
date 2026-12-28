@@ -34,7 +34,7 @@ Repository này cung cấp **Google Colab notebook** và script tiện ích đ�
    - **Bước 1:** Kiểm tra GPU, RAM và dung lượng đĩa.
    - **Bước 2:** Cài đặt `acemusic` CLI và môi trường Python chính thức (lưu trực tiếp trên đĩa cục bộ Colab).
    - **Bước 3:** (Tùy chọn) Tải bản lượng tử hóa chỉ định từ Hugging Face (`lm`, `lm-int8`, `lm-int4`).
-   - **Bước 4:** Khởi động dịch vụ nền (`acemusic service start`).
+   - **Bước 4:** Bỏ qua **warm-up** model và khởi động dịch vụ nền (`acemusic service start`) gần như tức thì.
    - **Bước 5:** Tạo bài hát mới từ mô tả (caption) và lời bài hát (lyrics tùy chọn), nghe trực tiếp và tải về máy.
    - **Bước 6:** **Cover bài hát**:
      - **6.1:** Cài đặt `SheetSage2` (nếu cover từ file âm thanh `.mp3`/`.wav`/`.flac`/`.m4a`).
@@ -87,6 +87,7 @@ python scripts/generate_song.py \
 .
 ├── ACE_Music_V1_Flash_Colab.ipynb   # Notebook Google Colab chính (tạo nhạc + cover)
 ├── scripts/
+│   ├── disable_warmup.py            # Vá acemusic/engine.py để bỏ qua warm-up khi khởi động
 │   └── generate_song.py             # Helper gọi HTTP API của acemusic
 ├── README.md
 ├── LICENSE
