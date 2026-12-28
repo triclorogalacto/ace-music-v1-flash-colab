@@ -47,8 +47,9 @@ Repository này cung cấp **Google Colab notebook** và script tiện ích đ�
 ## Chạy cover bằng CLI
 
 ```bash
-# 1. Chuyển audio -> MIDI -> ABC (Basic Pitch + music21 + converter21)
-pip install basic-pitch onnxruntime music21 converter21
+# 1. Chuyển audio -> MIDI -> ABC (Basic Pitch ONNX + music21 + converter21)
+pip install "librosa>=0.8.0" "mir_eval>=0.6.0" "pretty_midi>=0.2.9" "resampy>=0.2.2,<0.4.3" scikit-learn "scipy>=1.4.1" soundfile typing_extensions onnxruntime music21 converter21
+pip install --no-deps basic-pitch==0.4.0
 python scripts/audio_to_abc.py original.mp3 -o score.abc
 
 # 2. Tạo bản cover từ file ABC

@@ -14,10 +14,14 @@ import sys
 
 
 def audio_to_midi(audio_path: pathlib.Path, midi_path: pathlib.Path) -> float:
-    """Transcribe audio to MIDI with Spotify's Basic Pitch. Returns duration in seconds."""
+    """Transcribe audio to MIDI with Spotify's Basic Pitch (ONNX). Returns duration in seconds."""
+    import basic_pitch
     from basic_pitch.inference import predict
 
-    _, midi_data, _ = predict(str(audio_path))
+    onnx_model_path = (
+        pathlib.Path(basic_pitch.__file__).parent / "saved_models" / "icassp_2022" / "nmp.onnx"
+    )
+    _, midi_data, _ = predict(str(audio_path), model_or_model_path=onnx_model_path)
     midi_path.parent.mkdir(parents=True, exist_ok=True)
     midi_data.write(str(midi_path))
     return float(midi_data.get_end_time())
