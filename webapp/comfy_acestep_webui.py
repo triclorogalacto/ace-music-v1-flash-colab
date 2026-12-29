@@ -568,7 +568,7 @@ async def index() -> str:
 
     <div id="cover-box" class="cover-box">
       <label for="audio-file">Chọn bài hát gốc (.mp3, .wav, .flac, .m4a)</label>
-      <input id="audio-file" type="file" accept="audio/*" />
+      <input id="audio-file" type="file" />
       <div id="upload-status" class="hint">Chưa tải file nào lên.</div>
 
       <label for="denoise">Mức độ biến đổi (Denoise): <span id="denoise-val">0.75</span></label>
