@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Lightweight, iPhone-friendly FastAPI Mobile Web UI backed by headless ComfyUI for YuE2.
+"""Lightweight, iPhone-friendly FastAPI Mobile Web UI backed by headless ComfyUI
+for HeartMuLa (T2M) + MuLaCover (Cover).
 
-Supports:
-- Text-to-Music (YuE2GenerateABC -> YuE2GenerateMusic -> KSampler -> VAEDecodeAudio)
-  with mode: full | melody | off (or custom pasted ABC score)
-- Cover from Reference Audio (LoadAudio -> SheetSage2AudioToABC -> YuE2GenerateMusic)
-  or Cover directly from an edited ABC score (skipping SheetSage2)
+Uses:
+- T2M:   BobRandomNumber/ComfyUI-HeartMuLa (HeartMuLa-oss-3B, Apache-2.0)
+- Cover: T8mars/Comfyui-Mulacover-T8 (HeartMuLa/MuLaCover, non-commercial MODEL_LICENSE)
 """
 
 from __future__ import annotations
@@ -23,37 +22,41 @@ from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 COMFY_URL = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
-DEFAULT_CHECKPOINT = os.environ.get("YUE2_CHECKPOINT", "yue2_3b_int8_convrot.safetensors")
-DEFAULT_AUDIO_ENCODER = os.environ.get("YUE2_AUDIO_ENCODER", "sheetsage2_bf16.safetensors")
+DEFAULT_HEARTMULA_BASE = os.environ.get("HEARTMULA_BASE_PATH", "HeartMuLa")
+DEFAULT_HEARTMULA_VERSION = os.environ.get("HEARTMULA_VERSION", "HeartMuLa-oss-3B")
+DEFAULT_CODEC_VERSION = os.environ.get("HEARTCODEC_VERSION", "HeartCodec-oss-20260123")
+DEFAULT_MULACOVER_ROOT = os.environ.get("MULACOVER_MODEL_ROOT", "/tmp/ComfyUI/models/MuLaCover-T8")
+DEFAULT_MULACOVER_DTYPE = os.environ.get("MULACOVER_DTYPE", "float16")
 
-app = FastAPI(title="YuE2 ComfyUI Mobile Web UI")
+app = FastAPI(title="HeartMuLa + MuLaCover ComfyUI Mobile Studio")
 
 
 class GenerateRequest(BaseModel):
     task: str = Field(default="t2m")  # "t2m" or "cover"
-    style: str = Field(..., min_length=1, max_length=4000)
     lyrics: str = Field(default="", max_length=12000)
-    mode: str = Field(default="full")  # t2m: "full" | "melody" | "off"; cover: "melody" | "full"
+    # T2M fields
+    tags: str = Field(default="pop, piano, warm male vocal, acoustic", max_length=4000)
+    model_version: str = Field(default=DEFAULT_HEARTMULA_VERSION)
+    codec_version: str = Field(default=DEFAULT_CODEC_VERSION)
+    # Cover fields
     cover_audio: str | None = Field(default=None)
-    abc_override: str = Field(default="", max_length=60000)
-    max_duration: float = Field(default=120.0, ge=10.0, le=900.0)
+    topic: str = Field(default="", max_length=500)
+    genre: str = Field(default="Vietnamese ballad", max_length=500)
+    instrument: str = Field(default="piano, acoustic guitar, soft strings", max_length=1000)
+    mood: str = Field(default="warm, emotional", max_length=500)
+    bpm: float = Field(default=0.0, ge=0.0, le=300.0)
+    semitone_shift: int = Field(default=0, ge=-12, le=12)
+    octave_shift: int = Field(default=0, ge=-2, le=2)
+    # Shared generation fields
+    duration_seconds: int = Field(default=60, ge=5, le=300)
     seed: int = Field(default=-1)
-    steps: int = Field(default=32, ge=1, le=100)
-    cfg: float = Field(default=1.0, ge=0.0, le=20.0)
-    sampler_name: str = Field(default="dpm_2")
-    scheduler: str = Field(default="sgm_uniform")
-    temperature: float = Field(default=1.0, ge=0.0, le=2.5)
-    top_p: float = Field(default=0.95, ge=0.05, le=1.0)
-    top_k: int = Field(default=100, ge=1, le=500)
-    repetition_penalty: float = Field(default=1.2, ge=1.0, le=2.5)
-    abc_max_tokens: int = Field(default=8192, ge=256, le=16384)
-    abc_temperature: float = Field(default=0.7, ge=0.0, le=2.0)
-    abc_top_p: float = Field(default=0.9, ge=0.05, le=1.0)
-    abc_top_k: int = Field(default=30, ge=1, le=500)
-    abc_repetition_penalty: float = Field(default=1.005, ge=1.0, le=2.0)
+    decode_seed: int = Field(default=-1)
+    cfg_scale: float = Field(default=1.5, ge=0.1, le=5.0)
+    temperature: float = Field(default=1.0, ge=0.1, le=2.0)
+    top_k: int = Field(default=50, ge=1, le=8191)
     audio_format: str = Field(default="mp3")  # "mp3" | "flac" | "opus"
-    checkpoint_name: str = Field(default=DEFAULT_CHECKPOINT)
-    audio_encoder_name: str = Field(default=DEFAULT_AUDIO_ENCODER)
+    mulacover_root: str = Field(default=DEFAULT_MULACOVER_ROOT)
+    mulacover_dtype: str = Field(default=DEFAULT_MULACOVER_DTYPE)
 
 
 def detect_duration_seconds(file_bytes: bytes, suffix: str) -> int | None:
@@ -68,7 +71,7 @@ def detect_duration_seconds(file_bytes: bytes, suffix: str) -> int | None:
             tmp_path = Path(tf.name)
         dur = float(librosa.get_duration(path=str(tmp_path)))
         if dur > 0 and np.isfinite(dur):
-            return min(900, max(10, int(round(dur))))
+            return min(300, max(5, int(round(dur))))
     except Exception:
         return None
     finally:
@@ -77,145 +80,115 @@ def detect_duration_seconds(file_bytes: bytes, suffix: str) -> int | None:
     return None
 
 
-def build_yue2_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
-    """Build a ComfyUI API prompt graph matching official YuE2 templates."""
+def build_heartmula_workflow(req: GenerateRequest, seed: int, decode_seed: int) -> dict[str, Any]:
+    """Build a ComfyUI API prompt graph for HeartMuLa T2M or MuLaCover Cover."""
     task = (req.task or "t2m").strip().lower()
     if task not in ("t2m", "cover"):
         raise ValueError(f"Unsupported task: {req.task}")
 
-    abc_text = (req.abc_override or "").strip()
-    raw_mode = (req.mode or ("melody" if task == "cover" else "full")).strip().lower()
-    if raw_mode not in ("full", "melody", "off"):
-        raw_mode = "melody" if task == "cover" else "full"
+    workflow: dict[str, Any] = {}
+    audio_ref: list[Any]
 
-    # YuE2GenerateMusic only accepts "full" or "melody".
-    # When abc is empty (""), ComfyUI automatically runs in "off" mode.
-    node_mode = "melody" if raw_mode == "melody" else "full"
-
-    workflow: dict[str, Any] = {
-        "1": {
-            "class_type": "CheckpointLoaderSimple",
+    if task == "t2m":
+        workflow["1"] = {
+            "class_type": "HeartMuLaLoader",
             "inputs": {
-                "ckpt_name": req.checkpoint_name,
+                "base_path": DEFAULT_HEARTMULA_BASE,
+                "model_version": req.model_version,
+                "torch_compile": False,
+                "compile_backend": "inductor",
+                "compile_mode": "default",
             },
-        },
-    }
-
-    abc_input: Any = ""
-    if task == "cover":
-        if abc_text:
-            abc_input = abc_text
-        else:
-            if not req.cover_audio:
-                raise ValueError("Cần upload file âm thanh gốc hoặc dán mã ABC để Cover.")
-            workflow["20"] = {
-                "class_type": "LoadAudio",
-                "inputs": {
-                    "audio": req.cover_audio,
-                },
-            }
-            workflow["21"] = {
-                "class_type": "AudioEncoderLoader",
-                "inputs": {
-                    "audio_encoder_name": req.audio_encoder_name,
-                },
-            }
-            workflow["22"] = {
-                "class_type": "SheetSage2AudioToABC",
-                "inputs": {
-                    "audio_encoder": ["21", 0],
-                    "audio": ["20", 0],
-                    "mode": node_mode,
-                },
-            }
-            abc_input = ["22", 0]
+        }
+        workflow["2"] = {
+            "class_type": "HeartMuLaCodecLoader",
+            "inputs": {
+                "base_path": DEFAULT_HEARTMULA_BASE,
+                "codec_version": req.codec_version,
+            },
+        }
+        workflow["3"] = {
+            "class_type": "HeartMuLaMusicGenerator",
+            "inputs": {
+                "model": ["1", 0],
+                "lyrics": req.lyrics,
+                "tags": (req.tags or "").strip(),
+                "duration_seconds": float(req.duration_seconds),
+                "seed": int(seed),
+                "temperature": float(req.temperature),
+                "top_k": int(min(1000, max(1, req.top_k))),
+                "cfg_scale": float(req.cfg_scale),
+            },
+        }
+        workflow["4"] = {
+            "class_type": "HeartMuLaAudioDecoder",
+            "inputs": {
+                "tokens": ["3", 0],
+                "codec": ["2", 0],
+            },
+        }
+        audio_ref = ["4", 0]
     else:
-        if abc_text:
-            abc_input = abc_text
-        elif raw_mode == "off":
-            abc_input = ""
-        else:
-            workflow["10"] = {
-                "class_type": "YuE2GenerateABC",
-                "inputs": {
-                    "clip": ["1", 1],
-                    "style": req.style.strip(),
-                    "lyrics": req.lyrics,
-                    "seed": seed,
-                    "mode": node_mode,
-                    "max_abc_tokens": int(req.abc_max_tokens),
-                    "temperature": float(req.abc_temperature),
-                    "top_p": float(req.abc_top_p),
-                    "top_k": int(req.abc_top_k),
-                    "repetition_penalty": float(req.abc_repetition_penalty),
-                    "penalty_window": 100,
-                },
-            }
-            abc_input = ["10", 0]
-
-    workflow["30"] = {
-        "class_type": "YuE2GenerateMusic",
-        "inputs": {
-            "clip": ["1", 1],
-            "style": req.style.strip(),
-            "lyrics": req.lyrics,
-            "abc": abc_input,
-            "seed": seed,
-            "mode": node_mode,
-            "max_duration": float(req.max_duration),
-            "temperature": float(req.temperature),
-            "top_p": float(req.top_p),
-            "top_k": int(req.top_k),
-            "repetition_penalty": float(req.repetition_penalty),
-        },
-    }
-
-    workflow["31"] = {
-        "class_type": "ConditioningZeroOut",
-        "inputs": {
-            "conditioning": ["30", 0],
-        },
-    }
-
-    workflow["32"] = {
-        "class_type": "EmptyYuE2LatentAudio",
-        "inputs": {
-            "seconds": ["30", 1],
-            "batch_size": 1,
-        },
-    }
-
-    workflow["33"] = {
-        "class_type": "KSampler",
-        "inputs": {
-            "model": ["1", 0],
-            "positive": ["30", 0],
-            "negative": ["31", 0],
-            "latent_image": ["32", 0],
-            "seed": seed,
-            "steps": int(req.steps),
-            "cfg": float(req.cfg),
-            "sampler_name": req.sampler_name,
-            "scheduler": req.scheduler,
-            "denoise": 1.0,
-        },
-    }
-
-    workflow["34"] = {
-        "class_type": "VAEDecodeAudio",
-        "inputs": {
-            "samples": ["33", 0],
-            "vae": ["1", 2],
-        },
-    }
+        if not req.cover_audio:
+            raise ValueError("Cần upload file âm thanh gốc trước khi Cover.")
+        workflow["10"] = {
+            "class_type": "LoadAudio",
+            "inputs": {
+                "audio": req.cover_audio,
+            },
+        }
+        workflow["11"] = {
+            "class_type": "T8MuLaCoverModelLoader",
+            "inputs": {
+                "model_root": req.mulacover_root,
+                "device": "auto",
+                "dtype": req.mulacover_dtype,
+                "lazy_load": True,
+            },
+        }
+        workflow["12"] = {
+            "class_type": "T8MuLaCoverAudioCondition",
+            "inputs": {
+                "model": ["11", 0],
+                "audio": ["10", 0],
+                "bpm": float(req.bpm),
+                "semitone_shift": int(req.semitone_shift),
+                "octave_shift": int(req.octave_shift),
+            },
+        }
+        workflow["13"] = {
+            "class_type": "T8MuLaCoverStyle",
+            "inputs": {
+                "topic": (req.topic or "").strip(),
+                "genre": (req.genre or "").strip(),
+                "instrument": (req.instrument or "").strip(),
+                "mood": (req.mood or "").strip(),
+            },
+        }
+        workflow["14"] = {
+            "class_type": "T8MuLaCoverGenerate",
+            "inputs": {
+                "model": ["11", 0],
+                "condition": ["12", 0],
+                "lyrics": req.lyrics,
+                "style_tags": ["13", 0],
+                "duration_seconds": int(req.duration_seconds),
+                "cfg_scale": float(req.cfg_scale),
+                "temperature": float(req.temperature),
+                "topk": int(min(8191, max(1, req.top_k))),
+                "seed": int(seed),
+                "decode_seed": int(decode_seed),
+            },
+        }
+        audio_ref = ["14", 0]
 
     fmt = (req.audio_format or "mp3").strip().lower()
-    prefix = f"audio/yue2_{task}"
+    prefix = f"audio/heartmula_{task}"
     if fmt == "flac":
         workflow["40"] = {
             "class_type": "SaveAudio",
             "inputs": {
-                "audio": ["34", 0],
+                "audio": audio_ref,
                 "filename_prefix": prefix,
             },
         }
@@ -223,7 +196,7 @@ def build_yue2_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
         workflow["40"] = {
             "class_type": "SaveAudioOpus",
             "inputs": {
-                "audio": ["34", 0],
+                "audio": audio_ref,
                 "filename_prefix": prefix,
                 "quality": "128k",
             },
@@ -232,7 +205,7 @@ def build_yue2_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
         workflow["40"] = {
             "class_type": "SaveAudioMP3",
             "inputs": {
-                "audio": ["34", 0],
+                "audio": audio_ref,
                 "filename_prefix": prefix,
                 "quality": "V0",
             },
@@ -314,9 +287,10 @@ async def upload_audio(file: UploadFile = File(...)) -> dict[str, Any]:
 
 @app.post("/api/generate")
 async def generate(req: GenerateRequest) -> dict[str, Any]:
-    seed = req.seed if req.seed >= 0 else random.randint(1, 2**50)
+    seed = req.seed if req.seed >= 0 else random.randint(1, 2**31 - 1)
+    decode_seed = req.decode_seed if req.decode_seed >= 0 else random.randint(1, 2**31 - 1)
     try:
-        prompt_graph = build_yue2_workflow(req, seed)
+        prompt_graph = build_heartmula_workflow(req, seed, decode_seed)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -342,8 +316,8 @@ async def generate(req: GenerateRequest) -> dict[str, Any]:
         "ok": True,
         "prompt_id": prompt_id,
         "seed": seed,
+        "decode_seed": decode_seed,
         "task": req.task,
-        "mode": req.mode,
     }
 
 
@@ -358,8 +332,7 @@ async def job_status(prompt_id: str) -> dict[str, Any]:
             if prompt_id in hist:
                 entry = hist[prompt_id]
                 status = entry.get("status", {})
-                status_str = status.get("status_str", "")
-                if status_str == "error":
+                if status.get("status_str") == "error":
                     msgs = status.get("messages", [])
                     err_text = "Lỗi thực thi trong ComfyUI."
                     for m in msgs:
@@ -426,7 +399,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<title>YuE2 Mobile Studio (ComfyUI)</title>
+<title>HeartMuLa + MuLaCover Studio (ComfyUI)</title>
 <style>
   :root {
     --bg: #0f1117;
@@ -435,32 +408,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --border: #2c3347;
     --text: #f3f5f9;
     --muted: #9aa4bf;
-    --accent: #6c8cff;
-    --accent2: #4f6ef7;
+    --accent: #a78bfa;
+    --accent2: #7c3aed;
     --ok: #34d399;
     --err: #fb7185;
     --warn: #fbbf24;
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body {
-    margin: 0;
-    padding: 14px 12px 48px;
-    background: var(--bg);
-    color: var(--text);
+    margin: 0; padding: 14px 12px 48px;
+    background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
-    font-size: 15px;
-    line-height: 1.45;
+    font-size: 15px; line-height: 1.45;
   }
   .wrap { max-width: 680px; margin: 0 auto; }
-  header {
-    display: flex; align-items: center; justify-content: space-between;
-    margin-bottom: 12px; gap: 8px;
-  }
-  h1 { font-size: 19px; margin: 0; letter-spacing: -0.2px; }
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; gap: 8px; }
+  h1 { font-size: 18px; margin: 0; }
   .badge {
     font-size: 12px; padding: 4px 10px; border-radius: 999px;
-    background: var(--card2); border: 1px solid var(--border); color: var(--muted);
-    white-space: nowrap;
+    background: var(--card2); border: 1px solid var(--border); color: var(--muted); white-space: nowrap;
   }
   .badge.ok { color: var(--ok); border-color: rgba(52,211,153,.4); }
   .badge.err { color: var(--err); border-color: rgba(251,113,133,.4); }
@@ -471,8 +437,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .tab {
     border: none; background: transparent; color: var(--muted);
-    padding: 11px 8px; border-radius: 10px; font-weight: 600; font-size: 14px;
-    cursor: pointer;
+    padding: 11px 8px; border-radius: 10px; font-weight: 600; font-size: 14px; cursor: pointer;
   }
   .tab.active { background: var(--accent2); color: #fff; }
   .card {
@@ -483,16 +448,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
   textarea, input[type="text"], input[type="number"], select {
     width: 100%; background: var(--card2); color: var(--text);
     border: 1px solid var(--border); border-radius: 10px;
-    padding: 10px 12px; font-size: 16px; outline: none;
-    font-family: inherit;
+    padding: 10px 12px; font-size: 16px; outline: none; font-family: inherit;
   }
   textarea:focus, input:focus, select:focus { border-color: var(--accent); }
   textarea.lyrics { min-height: 150px; resize: vertical; }
-  textarea.abc { min-height: 100px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
   .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 10px; }
   .field { margin-top: 10px; }
   .hint { font-size: 12px; color: var(--muted); margin-top: 5px; }
+  .info-box {
+    font-size: 12px; color: var(--ok);
+    background: rgba(52,211,153,.08); border: 1px solid rgba(52,211,153,.25);
+    border-radius: 10px; padding: 8px 10px; margin-bottom: 10px;
+  }
   .warn-box {
     font-size: 12px; color: var(--warn);
     background: rgba(251,191,36,.08); border: 1px solid rgba(251,191,36,.25);
@@ -501,8 +469,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .btn {
     width: 100%; padding: 14px; border: none; border-radius: 12px;
     background: linear-gradient(135deg, var(--accent), var(--accent2));
-    color: #fff; font-size: 16px; font-weight: 700; cursor: pointer;
-    margin-top: 10px;
+    color: #fff; font-size: 16px; font-weight: 700; cursor: pointer; margin-top: 10px;
   }
   .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn-sec {
@@ -530,38 +497,52 @@ HTML_PAGE = r"""<!DOCTYPE html>
     border-radius: 8px; background: var(--card2); border: 1px solid var(--border);
     color: var(--accent); text-decoration: none; font-size: 14px; font-weight: 600;
   }
-  details summary {
-    cursor: pointer; font-size: 14px; font-weight: 600; color: var(--muted);
-    padding: 4px 0; list-style: none;
-  }
   .hidden { display: none !important; }
-  .hist-item {
-    border-top: 1px solid var(--border); padding-top: 10px; margin-top: 10px;
-  }
-  .hist-meta { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
   .upload-box {
     border: 1.5px dashed var(--border); border-radius: 12px; padding: 12px;
     background: rgba(255,255,255,.02);
   }
   input[type="file"] { width: 100%; color: var(--text); font-size: 14px; }
+  .hist-item { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 10px; }
+  .hist-meta { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  details summary { cursor: pointer; font-size: 14px; font-weight: 600; color: var(--muted); padding: 4px 0; list-style: none; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>🎵 YuE2 Mobile Studio</h1>
+    <h1>💜 HeartMuLa ComfyUI Studio</h1>
     <div id="healthBadge" class="badge">Đang kiểm tra…</div>
   </header>
 
   <div class="tabs">
     <button id="tabT2m" class="tab active" onclick="switchTab('t2m')">✨ Tạo nhạc (T2M)</button>
-    <button id="tabCover" class="tab" onclick="switchTab('cover')">🎙️ Cover (Audio / ABC)</button>
+    <button id="tabCover" class="tab" onclick="switchTab('cover')">🎙️ Cover (MuLaCover)</button>
+  </div>
+
+  <!-- T2M PANEL -->
+  <div id="t2mPanel" class="card">
+    <div class="info-box">
+      <strong>HeartMuLa-oss-3B</strong> — giấy phép <strong>Apache-2.0</strong> (dùng thương mại thoải mái).
+    </div>
+    <div>
+      <label for="tagsInput">Tags / Phong cách (ngăn cách bằng dấu phẩy)</label>
+      <textarea id="tagsInput" rows="2" placeholder="ballad, vietnamese, piano, soft male vocal, acoustic guitar, warm"></textarea>
+    </div>
+    <div class="field">
+      <label for="modelVersion">Phiên bản model</label>
+      <select id="modelVersion">
+        <option value="HeartMuLa-oss-3B" selected>HeartMuLa-oss-3B (chuẩn)</option>
+        <option value="HeartMuLa-RL-oss-3B-20260123">HeartMuLa-RL-oss-3B-20260123</option>
+        <option value="HeartMuLa-oss-3B-happy-new-year">HeartMuLa-oss-3B-happy-new-year</option>
+      </select>
+    </div>
   </div>
 
   <!-- COVER PANEL -->
   <div id="coverPanel" class="card hidden">
     <div class="warn-box">
-      SheetSage2 trích xuất giai điệu từ file gốc sang ABC (<strong>CC BY-NC 4.0</strong>). Nếu bạn đã có sẵn ABC, dán vào ô bên dưới để bỏ qua SheetSage2.
+      <strong>MuLaCover</strong> tách giai điệu & hợp âm (YourMT3 + ChordNet) rồi phối lại theo style & lời mới. <em>(Weights & outputs theo <code>MODEL_LICENSE</code> phi thương mại.)</em>
     </div>
     <div class="upload-box">
       <label for="audioFile">Chọn file âm thanh gốc (.mp3, .wav, .flac, .m4a)</label>
@@ -569,44 +550,48 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button id="uploadBtn" class="btn-sec" type="button" onclick="uploadRefAudio()">⬆️ Tải file lên ComfyUI</button>
       <div id="uploadStatus" class="hint">Chưa chọn file gốc.</div>
     </div>
-    <div class="field">
-      <label for="coverMode">Chế độ Cover</label>
-      <select id="coverMode">
-        <option value="melody" selected>melody — Chỉ lấy giai điệu gốc (khuyên dùng cho Cover)</option>
-        <option value="full">full — Lấy cả giai điệu + hợp âm gốc</option>
-      </select>
+    <div class="row">
+      <div>
+        <label for="genreInput">Genre (Thể loại)</label>
+        <input id="genreInput" type="text" value="Vietnamese ballad" />
+      </div>
+      <div>
+        <label for="moodInput">Mood (Cảm xúc)</label>
+        <input id="moodInput" type="text" value="warm, emotional" />
+      </div>
     </div>
     <div class="field">
-      <label for="coverAbc">ABC tùy chỉnh (tùy chọn — nếu điền sẽ bỏ qua SheetSage2)</label>
-      <textarea id="coverAbc" class="abc" placeholder="X:1&#10;M:4/4&#10;K:C&#10;..."></textarea>
+      <label for="instrumentInput">Instrument (Nhạc cụ)</label>
+      <input id="instrumentInput" type="text" value="piano, acoustic guitar, soft strings" />
     </div>
+    <div class="row3">
+      <div>
+        <label for="bpmInput">BPM (0=tự đo)</label>
+        <input id="bpmInput" type="number" step="1" min="0" max="300" value="0" />
+      </div>
+      <div>
+        <label for="semiInput">Dịch cung</label>
+        <input id="semiInput" type="number" min="-12" max="12" value="0" />
+      </div>
+      <div>
+        <label for="octInput">Quãng tám</label>
+        <input id="octInput" type="number" min="-2" max="2" value="0" />
+      </div>
+    </div>
+    <div class="hint">Mẹo: giọng nam hát quá cao → thử <code>Dịch cung = -12</code>; giọng nữ thấp → <code>+12</code>.</div>
   </div>
 
   <!-- SHARED INPUTS -->
   <div class="card">
-    <div id="t2mModeWrap">
-      <label for="t2mMode">Chế độ tạo nhạc</label>
-      <select id="t2mMode">
-        <option value="full" selected>full — Tự sinh ABC (giai điệu + hợp âm) rồi tạo nhạc</option>
-        <option value="melody">melody — Tự sinh ABC chỉ giai điệu rồi phối mới</option>
-        <option value="off">off — Bỏ qua ABC (tạo nhạc trực tiếp)</option>
-      </select>
-    </div>
-
-    <div class="field">
-      <label for="styleInput">Style (thể loại, giọng hát, ngôn ngữ, tempo, nhạc cụ)</label>
-      <textarea id="styleInput" rows="3" placeholder="Vietnamese ballad, emotional male vocal, slow 76 BPM, warm grand piano, acoustic guitar, soft strings, intimate mix"></textarea>
-    </div>
-
-    <div class="field">
+    <div>
       <label for="lyricsInput">Lời bài hát (dùng thẻ [Verse], [Chorus], [Bridge], [Outro])</label>
       <textarea id="lyricsInput" class="lyrics" placeholder="[Verse]&#10;...&#10;&#10;[Chorus]&#10;..."></textarea>
     </div>
 
     <div class="row">
       <div>
-        <label for="maxDuration">Thời lượng tối đa (giây)</label>
-        <input id="maxDuration" type="number" min="10" max="900" value="120" />
+        <label for="durationInput">Thời lượng (giây, 5–300)</label>
+        <input id="durationInput" type="number" min="5" max="300" value="60" />
       </div>
       <div>
         <label for="audioFormat">Định dạng xuất</label>
@@ -624,57 +609,33 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <input id="seedInput" type="number" value="-1" />
       </div>
       <div>
-        <label for="stepsInput">Steps (mặc định 32)</label>
-        <input id="stepsInput" type="number" min="1" max="100" value="32" />
+        <label for="cfgInput">CFG Scale</label>
+        <input id="cfgInput" type="number" step="0.1" min="0.1" max="5.0" value="1.5" />
       </div>
     </div>
   </div>
 
   <div class="card">
     <details>
-      <summary>⚙️ Cài đặt nâng cao (Sampling & ABC)</summary>
-      <div class="row3">
-        <div>
-          <label for="cfgInput">CFG</label>
-          <input id="cfgInput" type="number" step="0.1" value="1.0" />
-        </div>
-        <div>
-          <label for="tempInput">Temp</label>
-          <input id="tempInput" type="number" step="0.05" value="1.0" />
-        </div>
-        <div>
-          <label for="repInput">Rep Pen</label>
-          <input id="repInput" type="number" step="0.05" value="1.2" />
-        </div>
-      </div>
+      <summary>⚙️ Cài đặt nâng cao</summary>
       <div class="row">
         <div>
-          <label for="topPInput">Top-P</label>
-          <input id="topPInput" type="number" step="0.05" value="0.95" />
+          <label for="tempInput">Temperature</label>
+          <input id="tempInput" type="number" step="0.05" min="0.1" max="2.0" value="1.0" />
         </div>
         <div>
-          <label for="topKInput">Top-K</label>
-          <input id="topKInput" type="number" value="100" />
+          <label for="topkInput">Top-K (T2M: 50, Cover: 250)</label>
+          <input id="topkInput" type="number" min="1" max="8191" value="50" />
         </div>
       </div>
-      <div class="row">
-        <div>
-          <label for="samplerInput">Sampler</label>
-          <input id="samplerInput" type="text" value="dpm_2" />
-        </div>
-        <div>
-          <label for="schedulerInput">Scheduler</label>
-          <input id="schedulerInput" type="text" value="sgm_uniform" />
-        </div>
-      </div>
-      <div id="t2mAbcWrap" class="field">
-        <label for="t2mAbc">ABC tùy chỉnh cho T2M (tùy chọn)</label>
-        <textarea id="t2mAbc" class="abc" placeholder="Để trống để YuE2 tự viết ABC"></textarea>
+      <div class="field">
+        <label for="topicInput">Topic (dành riêng cho Cover, tùy chọn)</label>
+        <input id="topicInput" type="text" placeholder="Để trống nếu không cần" />
       </div>
     </details>
   </div>
 
-  <button id="genBtn" class="btn" type="button" onclick="startGenerate()">🚀 Tạo nhạc</button>
+  <button id="genBtn" class="btn" type="button" onclick="startGenerate()">🚀 Tạo nhạc (T2M)</button>
   <button id="stopBtn" class="btn-danger hidden" type="button" onclick="interruptJob()">⏹ Dừng tác vụ</button>
 
   <div id="statusBox" class="status"></div>
@@ -698,11 +659,8 @@ let historyItems = [];
 
 async function safeJson(resp) {
   const txt = await resp.text();
-  try {
-    return JSON.parse(txt);
-  } catch (e) {
-    throw new Error(`Phản hồi không phải JSON (${resp.status}): ${txt.slice(0, 180)}`);
-  }
+  try { return JSON.parse(txt); }
+  catch (e) { throw new Error(`Phản hồi không phải JSON (${resp.status}): ${txt.slice(0, 180)}`); }
 }
 
 function showStatus(msg, kind = '') {
@@ -715,10 +673,10 @@ function switchTab(tab) {
   currentTask = tab;
   document.getElementById('tabT2m').classList.toggle('active', tab === 't2m');
   document.getElementById('tabCover').classList.toggle('active', tab === 'cover');
+  document.getElementById('t2mPanel').classList.toggle('hidden', tab !== 't2m');
   document.getElementById('coverPanel').classList.toggle('hidden', tab !== 'cover');
-  document.getElementById('t2mModeWrap').classList.toggle('hidden', tab !== 't2m');
-  document.getElementById('t2mAbcWrap').classList.toggle('hidden', tab !== 't2m');
-  document.getElementById('genBtn').textContent = tab === 'cover' ? '🎙️ Tạo bản Cover' : '🚀 Tạo nhạc';
+  document.getElementById('genBtn').textContent = tab === 'cover' ? '🎙️ Tạo bản Cover (MuLaCover)' : '🚀 Tạo nhạc (T2M)';
+  document.getElementById('topkInput').value = tab === 'cover' ? '250' : '50';
 }
 
 async function checkHealth() {
@@ -726,16 +684,10 @@ async function checkHealth() {
   try {
     const r = await fetch('/api/health');
     const d = await safeJson(r);
-    if (d.ok) {
-      badge.textContent = 'ComfyUI sẵn sàng';
-      badge.className = 'badge ok';
-    } else {
-      badge.textContent = 'ComfyUI chưa sẵn sàng';
-      badge.className = 'badge err';
-    }
+    if (d.ok) { badge.textContent = 'ComfyUI sẵn sàng'; badge.className = 'badge ok'; }
+    else { badge.textContent = 'ComfyUI chưa sẵn sàng'; badge.className = 'badge err'; }
   } catch (e) {
-    badge.textContent = 'Mất kết nối';
-    badge.className = 'badge err';
+    badge.textContent = 'Mất kết nối'; badge.className = 'badge err';
   }
 }
 
@@ -743,10 +695,7 @@ async function uploadRefAudio() {
   const inp = document.getElementById('audioFile');
   const st = document.getElementById('uploadStatus');
   const btn = document.getElementById('uploadBtn');
-  if (!inp.files || !inp.files.length) {
-    st.textContent = 'Hãy chọn một file âm thanh trước.';
-    return;
-  }
+  if (!inp.files || !inp.files.length) { st.textContent = 'Hãy chọn một file âm thanh trước.'; return; }
   const f = inp.files[0];
   const fd = new FormData();
   fd.append('file', f);
@@ -760,7 +709,7 @@ async function uploadRefAudio() {
     let info = `✅ Đã tải: ${d.comfy_name} (${(d.size_bytes / 1048576).toFixed(1)} MB)`;
     if (d.duration) {
       info += ` • ~${d.duration}s`;
-      document.getElementById('maxDuration').value = d.duration;
+      document.getElementById('durationInput').value = Math.min(300, d.duration);
     }
     st.textContent = info;
   } catch (e) {
@@ -771,41 +720,29 @@ async function uploadRefAudio() {
 }
 
 async function startGenerate() {
-  const style = document.getElementById('styleInput').value.trim();
-  if (!style) {
-    showStatus('Vui lòng nhập mô tả Style.', 'err');
+  if (currentTask === 'cover' && !uploadedComfyName) {
+    showStatus('Hãy tải lên file âm thanh gốc trước khi Cover.', 'err');
     return;
   }
-  const lyrics = document.getElementById('lyricsInput').value;
-  const abcOverride = currentTask === 'cover'
-    ? document.getElementById('coverAbc').value.trim()
-    : document.getElementById('t2mAbc').value.trim();
-
-  if (currentTask === 'cover' && !abcOverride && !uploadedComfyName) {
-    showStatus('Hãy tải lên file âm thanh gốc hoặc dán mã ABC để Cover.', 'err');
-    return;
-  }
-
   const payload = {
     task: currentTask,
-    style,
-    lyrics,
-    mode: currentTask === 'cover'
-      ? document.getElementById('coverMode').value
-      : document.getElementById('t2mMode').value,
+    lyrics: document.getElementById('lyricsInput').value,
+    tags: document.getElementById('tagsInput').value.trim() || 'pop, piano, vocal',
+    model_version: document.getElementById('modelVersion').value,
     cover_audio: currentTask === 'cover' ? uploadedComfyName : null,
-    abc_override: abcOverride,
-    max_duration: parseFloat(document.getElementById('maxDuration').value || '120'),
+    topic: document.getElementById('topicInput').value.trim(),
+    genre: document.getElementById('genreInput').value.trim(),
+    instrument: document.getElementById('instrumentInput').value.trim(),
+    mood: document.getElementById('moodInput').value.trim(),
+    bpm: parseFloat(document.getElementById('bpmInput').value || '0'),
+    semitone_shift: parseInt(document.getElementById('semiInput').value || '0', 10),
+    octave_shift: parseInt(document.getElementById('octInput').value || '0', 10),
+    duration_seconds: parseInt(document.getElementById('durationInput').value || '60', 10),
     audio_format: document.getElementById('audioFormat').value,
     seed: parseInt(document.getElementById('seedInput').value || '-1', 10),
-    steps: parseInt(document.getElementById('stepsInput').value || '32', 10),
-    cfg: parseFloat(document.getElementById('cfgInput').value || '1.0'),
+    cfg_scale: parseFloat(document.getElementById('cfgInput').value || '1.5'),
     temperature: parseFloat(document.getElementById('tempInput').value || '1.0'),
-    top_p: parseFloat(document.getElementById('topPInput').value || '0.95'),
-    top_k: parseInt(document.getElementById('topKInput').value || '100', 10),
-    repetition_penalty: parseFloat(document.getElementById('repInput').value || '1.2'),
-    sampler_name: document.getElementById('samplerInput').value.trim() || 'dpm_2',
-    scheduler: document.getElementById('schedulerInput').value.trim() || 'sgm_uniform',
+    top_k: parseInt(document.getElementById('topkInput').value || (currentTask === 'cover' ? '250' : '50'), 10),
   };
 
   document.getElementById('genBtn').disabled = true;
@@ -814,14 +751,13 @@ async function startGenerate() {
 
   try {
     const r = await fetch('/api/generate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     const d = await safeJson(r);
     if (!r.ok || !d.ok) throw new Error(d.detail || d.error || 'Không gửi được prompt');
     showStatus(`Đã xếp hàng (seed ${d.seed}). Đang xử lý…`);
-    pollJob(d.prompt_id, d.seed, payload.task, payload.mode, payload.style);
+    pollJob(d.prompt_id, d.seed, payload.task);
   } catch (e) {
     showStatus('❌ ' + e.message, 'err');
     document.getElementById('genBtn').disabled = false;
@@ -829,7 +765,7 @@ async function startGenerate() {
   }
 }
 
-function pollJob(promptId, seed, task, mode, style) {
+function pollJob(promptId, seed, task) {
   if (pollTimer) clearInterval(pollTimer);
   const started = Date.now();
   pollTimer = setInterval(async () => {
@@ -838,22 +774,20 @@ function pollJob(promptId, seed, task, mode, style) {
       const r = await fetch(`/api/job/${encodeURIComponent(promptId)}`);
       const d = await safeJson(r);
       if (d.status === 'done') {
-        clearInterval(pollTimer);
-        pollTimer = null;
+        clearInterval(pollTimer); pollTimer = null;
         document.getElementById('genBtn').disabled = false;
         document.getElementById('stopBtn').classList.add('hidden');
         showStatus(`✅ Hoàn tất sau ${elapsed}s! (seed ${seed})`, 'ok');
-        renderResult(d.audio_files || [], seed, task, mode, style);
+        renderResult(d.audio_files || [], seed, task);
       } else if (d.status === 'error') {
-        clearInterval(pollTimer);
-        pollTimer = null;
+        clearInterval(pollTimer); pollTimer = null;
         document.getElementById('genBtn').disabled = false;
         document.getElementById('stopBtn').classList.add('hidden');
         showStatus('❌ Lỗi: ' + (d.error || 'Không rõ'), 'err');
       } else if (d.status === 'queued') {
         showStatus(`⏳ Đang chờ hàng đợi (#${d.queue_position})… ${elapsed}s`);
       } else {
-        showStatus(`⏳ Đang sinh nhạc YuE2… ${elapsed}s (lần đầu tải model sẽ lâu hơn)`);
+        showStatus(`⏳ Đang tạo nhạc (${task.toUpperCase()})… ${elapsed}s`);
       }
     } catch (e) {
       showStatus(`⏳ Đang kiểm tra lại… (${elapsed}s)`);
@@ -861,24 +795,20 @@ function pollJob(promptId, seed, task, mode, style) {
   }, 2000);
 }
 
-function renderResult(files, seed, task, mode, style) {
+function renderResult(files, seed, task) {
   const card = document.getElementById('resultCard');
   const box = document.getElementById('resultContent');
   box.innerHTML = '';
-  if (!files.length) {
-    box.textContent = 'Hoàn tất nhưng không tìm thấy file audio đầu ra.';
-    card.classList.remove('hidden');
-    return;
-  }
+  if (!files.length) { box.textContent = 'Hoàn tất nhưng không tìm thấy file audio đầu ra.'; card.classList.remove('hidden'); return; }
   for (const f of files) {
     const div = document.createElement('div');
     div.innerHTML = `
-      <div class="hist-meta">${task.toUpperCase()} (${mode}) • seed ${seed} • ${f.filename}</div>
+      <div class="hist-meta">${task.toUpperCase()} • seed ${seed} • ${f.filename}</div>
       <audio controls playsinline src="${f.url}"></audio>
       <a class="dl-link" href="${f.url}" download="${f.filename}">⬇️ Tải về</a>
     `;
     box.appendChild(div);
-    historyItems.unshift({ url: f.url, filename: f.filename, seed, task, mode, style: style.slice(0, 80) });
+    historyItems.unshift({ url: f.url, filename: f.filename, seed, task });
   }
   card.classList.remove('hidden');
   renderHistory();
@@ -887,14 +817,11 @@ function renderResult(files, seed, task, mode, style) {
 function renderHistory() {
   const card = document.getElementById('historyCard');
   const list = document.getElementById('historyList');
-  if (historyItems.length <= 1) {
-    card.classList.add('hidden');
-    return;
-  }
+  if (historyItems.length <= 1) { card.classList.add('hidden'); return; }
   card.classList.remove('hidden');
   list.innerHTML = historyItems.slice(1, 10).map(item => `
     <div class="hist-item">
-      <div class="hist-meta">${item.task.toUpperCase()} (${item.mode}) • seed ${item.seed} • ${item.style}</div>
+      <div class="hist-meta">${item.task.toUpperCase()} • seed ${item.seed} • ${item.filename}</div>
       <audio controls playsinline src="${item.url}"></audio>
       <a class="dl-link" href="${item.url}" download="${item.filename}">⬇️ Tải ${item.filename}</a>
     </div>
@@ -902,12 +829,8 @@ function renderHistory() {
 }
 
 async function interruptJob() {
-  try {
-    await fetch('/api/interrupt', { method: 'POST' });
-    showStatus('Đã gửi lệnh dừng tới ComfyUI.');
-  } catch (e) {
-    showStatus('Không dừng được: ' + e.message, 'err');
-  }
+  try { await fetch('/api/interrupt', { method: 'POST' }); showStatus('Đã gửi lệnh dừng tới ComfyUI.'); }
+  catch (e) { showStatus('Không dừng được: ' + e.message, 'err'); }
 }
 
 checkHealth();
