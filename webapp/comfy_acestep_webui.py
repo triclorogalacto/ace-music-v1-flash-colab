@@ -15,7 +15,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,8 @@ import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
+
+UPLOAD_JOBS: dict[str, dict[str, Any]] = {}
 
 COMFY_URL = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
 DEFAULT_DIT = os.environ.get("ACESTEP_DIT", "acestep_v1.5_xl_turbo_bf16.safetensors")
@@ -295,6 +299,55 @@ async def health() -> dict[str, Any]:
         return {"comfyui": "offline", "error": str(exc)}
 
 
+def _process_upload_job(
+    upload_id: str,
+    content: bytes,
+    safe_name: str,
+    suffix: str,
+    content_type: str,
+    separate_vocals: bool,
+) -> None:
+    separated = False
+    try:
+        if separate_vocals:
+            UPLOAD_JOBS[upload_id] = {
+                "status": "processing",
+                "message": "Đang tách bỏ giọng gốc bằng Demucs (CPU)…",
+            }
+            content, safe_name = separate_no_vocals(content, safe_name)
+            suffix = ".wav"
+            content_type = "audio/wav"
+            separated = True
+
+        UPLOAD_JOBS[upload_id] = {
+            "status": "processing",
+            "message": "Đang gửi file lên ComfyUI & phân tích BPM/Key…",
+        }
+        with httpx.Client(timeout=120.0) as client:
+            resp = client.post(
+                f"{COMFY_URL}/upload/image",
+                files={"image": (safe_name, content, content_type)},
+                data={"overwrite": "true", "type": "input"},
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"ComfyUI trả lỗi {resp.status_code}: {resp.text[:200]}")
+            data = resp.json()
+
+        meta = detect_audio_metadata(content, suffix)
+        UPLOAD_JOBS[upload_id] = {
+            "status": "done",
+            "name": data.get("name", safe_name),
+            "subfolder": data.get("subfolder", ""),
+            "separated": separated,
+            **meta,
+        }
+    except Exception as exc:
+        UPLOAD_JOBS[upload_id] = {
+            "status": "error",
+            "detail": str(exc),
+        }
+
+
 @app.post("/api/upload")
 async def upload_audio(
     file: UploadFile = File(...),
@@ -306,42 +359,27 @@ async def upload_audio(
     safe_name = Path(file.filename or "audio.mp3").name
     suffix = Path(safe_name).suffix or ".mp3"
     content_type = file.content_type or "audio/mpeg"
-    separated = False
 
-    if separate_vocals:
-        try:
-            content, safe_name = separate_no_vocals(content, safe_name)
-            suffix = ".wav"
-            content_type = "audio/wav"
-            separated = True
-        except Exception as exc:
-            raise HTTPException(
-                status_code=500,
-                detail=f"Tách nhạc nền (Demucs) thất bại: {exc}",
-            ) from exc
-
-    try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            resp = await client.post(
-                f"{COMFY_URL}/upload/image",
-                files={"image": (safe_name, content, content_type)},
-                data={"overwrite": "true", "type": "input"},
-            )
-            if resp.status_code >= 400:
-                raise HTTPException(status_code=resp.status_code, detail=resp.text)
-            data = resp.json()
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Không upload được lên ComfyUI: {exc}") from exc
-
-    meta = detect_audio_metadata(content, suffix)
-    return {
-        "name": data.get("name", safe_name),
-        "subfolder": data.get("subfolder", ""),
-        "separated": separated,
-        **meta,
+    upload_id = uuid.uuid4().hex
+    UPLOAD_JOBS[upload_id] = {
+        "status": "processing",
+        "message": "Đã nhận file, đang khởi chạy xử lý…",
     }
+    thread = threading.Thread(
+        target=_process_upload_job,
+        args=(upload_id, content, safe_name, suffix, content_type, separate_vocals),
+        daemon=True,
+    )
+    thread.start()
+    return {"upload_id": upload_id, "status": "processing"}
+
+
+@app.get("/api/upload_status/{upload_id}")
+async def upload_status(upload_id: str) -> dict[str, Any]:
+    job = UPLOAD_JOBS.get(upload_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình upload.")
+    return job
 
 
 @app.post("/api/generate")
@@ -767,15 +805,28 @@ $('denoise').addEventListener('input', () => {{
   $('denoise-val').textContent = Number($('denoise').value).toFixed(2);
 }});
 
+let uploadPolling = null;
+
+async function safeJson(resp) {{
+  const text = await resp.text();
+  try {{
+    return JSON.parse(text);
+  }} catch {{
+    throw new Error(`HTTP ${{resp.status}}: ${{text.slice(0, 120).replace(/<[^>]+>/g, ' ').trim()}}`);
+  }}
+}}
+
 $('audio-file').addEventListener('change', async (e) => {{
   const file = e.target.files && e.target.files[0];
   if (!file) return;
+  if (uploadPolling) {{
+    clearInterval(uploadPolling);
+    uploadPolling = null;
+  }}
   const doSep = $('sep-vocals').checked;
   const st = $('upload-status');
   st.style.color = '';
-  st.textContent = doSep
-    ? `Đang tải "${{file.name}}" & tách giọng gốc bằng Demucs (vui lòng chờ 30–60s)…`
-    : `Đang tải "${{file.name}}" lên & phân tích BPM/Key…`;
+  st.textContent = `Đang tải "${{file.name}}" lên server…`;
   st.className = 'hint';
   uploadedAudioName = null;
   const fd = new FormData();
@@ -783,24 +834,51 @@ $('audio-file').addEventListener('change', async (e) => {{
   fd.append('separate_vocals', doSep ? 'true' : 'false');
   try {{
     const r = await fetch('/api/upload', {{ method: 'POST', body: fd }});
-    const d = await r.json();
+    const d = await safeJson(r);
     if (!r.ok) throw new Error(d.detail || 'Upload thất bại');
-    uploadedAudioName = d.name;
-    let info = d.separated ? `Đã tách nhạc nền: ${{d.name}}` : `Đã tải: ${{d.name}}`;
-    if (d.duration) {{
-      $('duration').value = d.duration;
-      info += ` · ${{d.duration}}s`;
-    }}
-    if (d.bpm) {{
-      $('bpm').value = d.bpm;
-      info += ` · ${{d.bpm}} BPM`;
-    }}
-    if (d.keyscale) {{
-      $('keyscale').value = d.keyscale;
-      info += ` · ${{d.keyscale}}`;
-    }}
-    st.textContent = info;
-    st.className = 'hint ok';
+
+    const startedAt = Date.now();
+    const checkUpload = async () => {{
+      try {{
+        const sr = await fetch(`/api/upload_status/${{encodeURIComponent(d.upload_id)}}`);
+        const sd = await safeJson(sr);
+        const secs = Math.round((Date.now() - startedAt) / 1000);
+        if (sd.status === 'done') {{
+          clearInterval(uploadPolling);
+          uploadPolling = null;
+          uploadedAudioName = sd.name;
+          let info = sd.separated ? `Đã tách nhạc nền: ${{sd.name}}` : `Đã tải: ${{sd.name}}`;
+          if (sd.duration) {{
+            $('duration').value = sd.duration;
+            info += ` · ${{sd.duration}}s`;
+          }}
+          if (sd.bpm) {{
+            $('bpm').value = sd.bpm;
+            info += ` · ${{sd.bpm}} BPM`;
+          }}
+          if (sd.keyscale) {{
+            $('keyscale').value = sd.keyscale;
+            info += ` · ${{sd.keyscale}}`;
+          }}
+          st.textContent = `${{info}} (${{secs}}s)`;
+          st.className = 'hint ok';
+        }} else if (sd.status === 'error') {{
+          clearInterval(uploadPolling);
+          uploadPolling = null;
+          st.textContent = `Lỗi: ${{sd.detail || 'Không rõ'}}`;
+          st.className = 'hint';
+          st.style.color = 'var(--err)';
+        }} else {{
+          st.textContent = `${{sd.message || 'Đang xử lý…'}} (${{secs}}s)`;
+          st.className = 'hint';
+        }}
+      }} catch (pollErr) {{
+        const secs = Math.round((Date.now() - startedAt) / 1000);
+        st.textContent = `Đang chờ kết nối lại… (${{secs}}s)`;
+      }}
+    }};
+    uploadPolling = setInterval(checkUpload, 2000);
+    checkUpload();
   }} catch (err) {{
     st.textContent = `Lỗi upload: ${{err.message}}`;
     st.className = 'hint';
