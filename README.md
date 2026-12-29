@@ -9,7 +9,7 @@ Repository này cung cấp **3 Google Colab notebook** (không dùng Google Driv
 | --- | --- | --- |
 | [**ACE_Music_V1_Flash_Colab.ipynb**](./ACE_Music_V1_Flash_Colab.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/ACE_Music_V1_Flash_Colab.ipynb) | **Hướng 1:** Tạo nhạc & Cover bằng **ACE-Music-V1-Flash** (đã bỏ warm-up) | **Demucs** (`MIT`) tách vocal + nhạc nền → **Basic Pitch ONNX** (`Apache-2.0`) bắt giai điệu vocal → **librosa** đo BPM & suy luận hợp âm theo ô nhịp → **music21** (`BSD-3-Clause`) + **converter21** (`MIT`) xuất ABC → `acemusic run --score` |
 | [**ACE_Step_1_5_Cover_Colab.ipynb**](./ACE_Step_1_5_Cover_Colab.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/ACE_Step_1_5_Cover_Colab.ipynb) | **Hướng 2:** Cover trực tiếp bằng **ACE-Step 1.5** *(CLI, tự nhận diện BPM/Key)* | `ACE-Step 1.5` mã hóa trực tiếp audio gốc thành *5 Hz music codes* → `acemusic run --cover --plan` (không cần ABC hay transcription) |
-| [**ComfyUI_ACE_Step_1_5_XL_Turbo_Colab.ipynb**](./ComfyUI_ACE_Step_1_5_XL_Turbo_Colab.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/ComfyUI_ACE_Step_1_5_XL_Turbo_Colab.ipynb) | **Hướng 3:** Chạy **ACE-Step 1.5 XL-Turbo** trên **ComfyUI** (`--lowvram`) | Tự tải weights từ `Comfy-Org/ACE-Step-1.5` và mở giao diện node ComfyUI qua Cloudflare Tunnel |
+| [**ComfyUI_ACE_Step_1_5_XL_Turbo_Colab.ipynb**](./ComfyUI_ACE_Step_1_5_XL_Turbo_Colab.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/ComfyUI_ACE_Step_1_5_XL_Turbo_Colab.ipynb) | **Hướng 3:** **ACE-Step 1.5 XL-Turbo** trên **ComfyUI** + **FastAPI Mobile UI** (tối ưu **iPhone**) | Chạy ComfyUI nền (`--lowvram`) và mở giao diện **FastAPI** siêu nhẹ (`webapp/comfy_acestep_webui.py`) qua Cloudflare Tunnel |
 
 ## Yêu cầu GPU trên Google Colab
 
@@ -49,6 +49,8 @@ python scripts/generate_song.py \
 ├── ACE_Music_V1_Flash_Colab.ipynb          # Hướng 1: ACE-Music-V1-Flash + Demucs + Basic Pitch -> ABC
 ├── ACE_Step_1_5_Cover_Colab.ipynb          # Hướng 2: ACE-Step 1.5 cover trực tiếp từ audio (CLI)
 ├── ComfyUI_ACE_Step_1_5_XL_Turbo_Colab.ipynb # Hướng 3: ComfyUI + ACE-Step 1.5 XL-Turbo (--lowvram)
+├── webapp/
+│   └── comfy_acestep_webui.py              # FastAPI Mobile Web UI (tối ưu iPhone) nối với ComfyUI API
 ├── scripts/
 │   ├── audio_to_abc.py              # Demucs -> Basic Pitch ONNX -> music21/converter21 + chords -> ABC
 │   ├── disable_warmup.py            # Vá acemusic/engine.py để bỏ qua warm-up (Flash)
