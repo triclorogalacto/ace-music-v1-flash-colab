@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import os
 import random
+import shutil
+import subprocess
+import sys
 import tempfile
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
@@ -105,6 +108,39 @@ def detect_audio_metadata(file_bytes: bytes, suffix: str) -> dict[str, Any]:
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
     return meta
+
+
+def separate_no_vocals(file_bytes: bytes, safe_name: str) -> tuple[bytes, str]:
+    """Separate audio with Demucs (two-stems=vocals) on CPU to avoid T4 VRAM conflicts.
+
+    Returns (no_vocals_wav_bytes, output_filename).
+    """
+    tmp_root = Path(tempfile.mkdtemp(prefix="demucs_webui_"))
+    try:
+        src_path = tmp_root / safe_name
+        src_path.write_bytes(file_bytes)
+        out_dir = tmp_root / "out"
+        cmd = [
+            sys.executable,
+            "-m",
+            "demucs.separate",
+            "-n",
+            "htdemucs",
+            "--two-stems=vocals",
+            "--device",
+            "cpu",
+            "-o",
+            str(out_dir),
+            str(src_path),
+        ]
+        subprocess.run(cmd, check=True)
+        candidates = list((out_dir / "htdemucs").rglob("no_vocals.wav"))
+        if not candidates:
+            raise RuntimeError("Demucs không tạo được file no_vocals.wav.")
+        stem_safe = Path(safe_name).stem.replace(" ", "_")[:60]
+        return candidates[0].read_bytes(), f"novocals_{stem_safe}.wav"
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 def build_acestep_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
@@ -260,13 +296,29 @@ async def health() -> dict[str, Any]:
 
 
 @app.post("/api/upload")
-async def upload_audio(file: UploadFile = File(...)) -> dict[str, Any]:
+async def upload_audio(
+    file: UploadFile = File(...),
+    separate_vocals: bool = Form(default=False),
+) -> dict[str, Any]:
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="File rỗng.")
     safe_name = Path(file.filename or "audio.mp3").name
     suffix = Path(safe_name).suffix or ".mp3"
     content_type = file.content_type or "audio/mpeg"
+    separated = False
+
+    if separate_vocals:
+        try:
+            content, safe_name = separate_no_vocals(content, safe_name)
+            suffix = ".wav"
+            content_type = "audio/wav"
+            separated = True
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Tách nhạc nền (Demucs) thất bại: {exc}",
+            ) from exc
 
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
@@ -287,6 +339,7 @@ async def upload_audio(file: UploadFile = File(...)) -> dict[str, Any]:
     return {
         "name": data.get("name", safe_name),
         "subfolder": data.get("subfolder", ""),
+        "separated": separated,
         **meta,
     }
 
@@ -585,13 +638,19 @@ async def index() -> str:
     </div>
 
     <div id="cover-box" class="cover-box">
+      <label style="display:flex;align-items:center;gap:8px;font-weight:600;color:var(--text);margin-bottom:4px;">
+        <input id="sep-vocals" type="checkbox" checked style="width:auto;margin:0;" />
+        Tự tách bỏ giọng gốc (Demucs) trước khi Cover
+      </label>
+      <div class="hint">Hết hẳn lỗi lúc lời gốc lúc lời mới · Chạy CPU để tránh tràn VRAM T4 (~30–60s)</div>
+
       <label for="audio-file">Chọn bài hát gốc (.mp3, .wav, .flac, .m4a)</label>
       <input id="audio-file" type="file" />
       <div id="upload-status" class="hint">Chưa tải file nào lên.</div>
 
-      <label for="denoise">Mức độ biến đổi (Denoise): <span id="denoise-val">0.75</span></label>
-      <input id="denoise" type="range" min="0.10" max="1.00" step="0.05" value="0.75" />
-      <div class="hint" style="margin-bottom:0;">Thấp (0.3–0.6): bám sát bài gốc · Cao (0.7–0.9): phối lại mạnh hơn</div>
+      <label for="denoise">Mức độ biến đổi (Denoise): <span id="denoise-val">0.60</span></label>
+      <input id="denoise" type="range" min="0.10" max="1.00" step="0.05" value="0.60" />
+      <div class="hint" style="margin-bottom:0;">Khuyến nghị 0.55–0.68 khi đã tách nhạc nền</div>
     </div>
 
     <label for="tags">Mô tả bài hát (Tags / Style)</label>
@@ -711,18 +770,23 @@ $('denoise').addEventListener('input', () => {{
 $('audio-file').addEventListener('change', async (e) => {{
   const file = e.target.files && e.target.files[0];
   if (!file) return;
+  const doSep = $('sep-vocals').checked;
   const st = $('upload-status');
-  st.textContent = `Đang tải "${{file.name}}" lên & phân tích BPM/Key…`;
+  st.style.color = '';
+  st.textContent = doSep
+    ? `Đang tải "${{file.name}}" & tách giọng gốc bằng Demucs (vui lòng chờ 30–60s)…`
+    : `Đang tải "${{file.name}}" lên & phân tích BPM/Key…`;
   st.className = 'hint';
   uploadedAudioName = null;
   const fd = new FormData();
   fd.append('file', file);
+  fd.append('separate_vocals', doSep ? 'true' : 'false');
   try {{
     const r = await fetch('/api/upload', {{ method: 'POST', body: fd }});
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || 'Upload thất bại');
     uploadedAudioName = d.name;
-    let info = `Đã tải: ${{d.name}}`;
+    let info = d.separated ? `Đã tách nhạc nền: ${{d.name}}` : `Đã tải: ${{d.name}}`;
     if (d.duration) {{
       $('duration').value = d.duration;
       info += ` · ${{d.duration}}s`;
