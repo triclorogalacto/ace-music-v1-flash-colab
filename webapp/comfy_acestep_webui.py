@@ -110,9 +110,18 @@ def detect_audio_metadata(file_bytes: bytes, suffix: str) -> dict[str, Any]:
 def build_acestep_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
     """Build ComfyUI API prompt graph for Text-to-Music or Audio Cover."""
     is_cover = req.mode == "cover" and bool(req.cover_audio)
-    quality = "V0" if req.audio_format == "mp3" else "default"
     gen_codes = False if is_cover else req.generate_audio_codes
     denoise = req.denoise if is_cover else 1.0
+    prefix = "audio/ACE_Step1.5_cover" if is_cover else "audio/ACE_Step1.5_webui"
+    save_inputs: dict[str, Any] = {
+        "audio": ["18", 0],
+        "filename_prefix": prefix,
+        "format": req.audio_format if req.audio_format in ("mp3", "flac", "opus") else "mp3",
+    }
+    if save_inputs["format"] == "mp3":
+        save_inputs["format.quality"] = "V0"
+    elif save_inputs["format"] == "opus":
+        save_inputs["format.quality"] = "128k"
 
     workflow: dict[str, Any] = {
         "104": {
@@ -194,12 +203,7 @@ def build_acestep_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
         },
         "111": {
             "class_type": "SaveAudioAdvanced",
-            "inputs": {
-                "audio": ["18", 0],
-                "filename_prefix": "audio/ACE_Step1.5_cover" if is_cover else "audio/ACE_Step1.5_webui",
-                "format": req.audio_format,
-                "quality": quality,
-            },
+            "inputs": save_inputs,
         },
     }
 
@@ -613,7 +617,7 @@ async def index() -> str:
         <select id="audio_format">
           <option value="mp3" selected>MP3</option>
           <option value="flac">FLAC</option>
-          <option value="wav">WAV</option>
+          <option value="opus">OPUS</option>
         </select>
       </div>
       <div>
