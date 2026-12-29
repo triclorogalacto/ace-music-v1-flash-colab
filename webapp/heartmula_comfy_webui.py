@@ -33,7 +33,12 @@ DEFAULT_HEARTMULA_BASE = os.environ.get("HEARTMULA_BASE_PATH", "HeartMuLa")
 DEFAULT_HEARTMULA_VERSION = os.environ.get("HEARTMULA_VERSION", "HeartMuLa-oss-3B")
 DEFAULT_CODEC_VERSION = os.environ.get("HEARTCODEC_VERSION", "HeartCodec-oss-20260123")
 DEFAULT_MULACOVER_ROOT = os.environ.get("MULACOVER_MODEL_ROOT", "/tmp/ComfyUI/models/MuLaCover-T8")
+DEFAULT_MULACOVER_NODE_DIR = os.environ.get(
+    "MULACOVER_NODE_DIR",
+    "/tmp/ComfyUI/custom_nodes/Comfyui-Mulacover-T8",
+)
 DEFAULT_MULACOVER_DTYPE = os.environ.get("MULACOVER_DTYPE", "float16")
+MIDI_STORE_DIR = Path(os.environ.get("MULACOVER_MIDI_DIR", "/tmp/mulacover_midi"))
 
 app = FastAPI(title="HeartMuLa + MuLaCover ComfyUI Mobile Studio")
 
@@ -47,6 +52,9 @@ class GenerateRequest(BaseModel):
     codec_version: str = Field(default=DEFAULT_CODEC_VERSION)
     # Cover fields
     cover_audio: str | None = Field(default=None)
+    melody_midi: str | None = Field(default=None)
+    chord_midi: str | None = Field(default=None)
+    drum_midi: str | None = Field(default=None)
     topic: str = Field(default="", max_length=500)
     genre: str = Field(default="Vietnamese ballad", max_length=500)
     instrument: str = Field(default="piano, acoustic guitar, soft strings", max_length=1000)
@@ -136,14 +144,9 @@ def build_heartmula_workflow(req: GenerateRequest, seed: int, decode_seed: int) 
         }
         audio_ref = ["4", 0]
     else:
-        if not req.cover_audio:
-            raise ValueError("Cần upload file âm thanh gốc trước khi Cover.")
-        workflow["10"] = {
-            "class_type": "LoadAudio",
-            "inputs": {
-                "audio": req.cover_audio,
-            },
-        }
+        use_midi = bool(req.melody_midi and req.chord_midi)
+        if not use_midi and not req.cover_audio:
+            raise ValueError("Cần upload file âm thanh gốc hoặc trích xuất MIDI trước khi Cover.")
         dtype = (req.mulacover_dtype or DEFAULT_MULACOVER_DTYPE).strip().lower()
         if dtype not in ("bfloat16", "float16", "float32"):
             dtype = "float16"
@@ -156,16 +159,36 @@ def build_heartmula_workflow(req: GenerateRequest, seed: int, decode_seed: int) 
                 "lazy_load": True,
             },
         }
-        workflow["12"] = {
-            "class_type": "T8MuLaCoverAudioCondition",
-            "inputs": {
-                "model": ["11", 0],
-                "audio": ["10", 0],
-                "bpm": float(req.bpm),
+        if use_midi:
+            midi_inputs: dict[str, Any] = {
+                "melody_midi": req.melody_midi,
+                "chord_midi": req.chord_midi,
                 "semitone_shift": int(req.semitone_shift),
                 "octave_shift": int(req.octave_shift),
-            },
-        }
+            }
+            if req.drum_midi:
+                midi_inputs["drum_midi"] = req.drum_midi
+            workflow["12"] = {
+                "class_type": "T8MuLaCoverMIDICondition",
+                "inputs": midi_inputs,
+            }
+        else:
+            workflow["10"] = {
+                "class_type": "LoadAudio",
+                "inputs": {
+                    "audio": req.cover_audio,
+                },
+            }
+            workflow["12"] = {
+                "class_type": "T8MuLaCoverAudioCondition",
+                "inputs": {
+                    "model": ["11", 0],
+                    "audio": ["10", 0],
+                    "bpm": float(req.bpm),
+                    "semitone_shift": int(req.semitone_shift),
+                    "octave_shift": int(req.octave_shift),
+                },
+            }
         workflow["13"] = {
             "class_type": "T8MuLaCoverStyle",
             "inputs": {
@@ -286,15 +309,15 @@ def _upload_bytes_to_comfy(filename: str, data: bytes, content_type: str = "audi
     return f"{subfolder}/{comfy_name}" if subfolder else comfy_name
 
 
-def _separate_vocals_demucs(input_path: Path, work_dir: Path, job: dict[str, Any]) -> Path:
-    """Separate vocals using Demucs (htdemucs), trying CUDA first then CPU fallback."""
+def _separate_stems_demucs(input_path: Path, work_dir: Path, job: dict[str, Any]) -> tuple[Path, Path]:
+    """Separate vocals and accompaniment using Demucs (htdemucs), trying CUDA first then CPU."""
     out_dir = work_dir / "demucs_out"
     out_dir.mkdir(parents=True, exist_ok=True)
     last_err = ""
     for device in ("cuda", "cpu"):
         if device == "cuda":
             _free_comfy_vram()
-        job["step"] = f"Đang tách vocal bằng Demucs ({device.upper()})…"
+        job["step"] = f"Đang tách vocal & nhạc nền bằng Demucs ({device.upper()})…"
         cmd = [
             sys.executable, "-m", "demucs.separate",
             "--two-stems=vocals",
@@ -306,15 +329,108 @@ def _separate_vocals_demucs(input_path: Path, work_dir: Path, job: dict[str, Any
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode == 0:
             vocals_files = list(out_dir.rglob("vocals.wav"))
+            no_vocals_files = list(out_dir.rglob("no_vocals.wav"))
             if vocals_files:
-                return vocals_files[0]
+                return vocals_files[0], (no_vocals_files[0] if no_vocals_files else input_path)
             last_err = "Demucs chạy xong nhưng không tìm thấy vocals.wav."
         else:
             last_err = (res.stderr or res.stdout or "").strip()[-400:]
     raise RuntimeError(f"Demucs lỗi: {last_err}")
 
 
-def _process_upload_job(job_id: str, raw: bytes, filename: str, content_type: str, separate_vocals: bool) -> None:
+def _extract_symbolic_midis(
+    melody_audio: Path,
+    accomp_audio: Path,
+    midi_dir: Path,
+    bpm: float,
+    job: dict[str, Any],
+) -> dict[str, Any]:
+    """Extract melody from vocals and chords/drums from accompaniment, saving 3 MIDI files."""
+    import gc
+
+    node_dir = Path(DEFAULT_MULACOVER_NODE_DIR)
+    vendor = node_dir / "vendor" / "mulacover"
+    for directory in (vendor / "compat", vendor / "src"):
+        val = str(directory)
+        if directory.is_dir() and val not in sys.path:
+            sys.path.insert(0, val)
+
+    _free_comfy_vram()
+    import torch
+    from mulacover import MuLaCoverGenPipeline
+    from mulacover.symbolic import SymbolicCondition
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    main_dtype = torch.float32 if device.type == "cpu" else torch.float16
+    pipe = None
+    try:
+        job["step"] = "Đang nạp YourMT3 + ChordNet…"
+        pipe = MuLaCoverGenPipeline.from_pretrained(
+            DEFAULT_MULACOVER_ROOT,
+            device=device,
+            dtype={
+                "mulacover": main_dtype,
+                "codec": torch.float32,
+                "qwen": torch.float32,
+                "transcriptor": torch.float32,
+            },
+            lazy_load=True,
+        )
+
+        # 1) Lấy melody (ưu tiên từ vocals.wav khi bật Demucs)
+        job["step"] = "Đang trích melody từ vocal…"
+        mel_inputs: dict[str, Any] = {"ref_audio": str(melody_audio)}
+        if bpm > 0:
+            mel_inputs["bpm"] = float(bpm)
+        cond_mel = pipe._symbolic_condition(mel_inputs)
+
+        # 2) Lấy chords + drums + BPM từ nhạc nền (nếu khác file melody)
+        if accomp_audio.resolve() != melody_audio.resolve():
+            job["step"] = "Đang trích hợp âm & drums từ nhạc nền…"
+            acc_inputs: dict[str, Any] = {"ref_audio": str(accomp_audio)}
+            if bpm > 0:
+                acc_inputs["bpm"] = float(bpm)
+            elif getattr(cond_mel, "bpm", None):
+                acc_inputs["bpm"] = float(cond_mel.bpm)
+            cond_acc = pipe._symbolic_condition(acc_inputs)
+            combined = SymbolicCondition(
+                melody=cond_mel.melody,
+                chords=cond_acc.chords,
+                drums=cond_acc.drums,
+                bpm=cond_acc.bpm if cond_acc.bpm is not None else cond_mel.bpm,
+            )
+        else:
+            combined = cond_mel
+
+        midi_dir.mkdir(parents=True, exist_ok=True)
+        paths = combined.save_midi(midi_dir)
+        return {
+            "melody_midi": str(paths["melody"]),
+            "chord_midi": str(paths["chord"]),
+            "drum_midi": str(paths["drums"]),
+            "bpm_detected": round(float(combined.bpm), 1) if getattr(combined, "bpm", None) else None,
+            "melody_notes": int(len(combined.melody)),
+            "chord_events": int(len(combined.chords)),
+            "drum_events": int(len(combined.drums)),
+        }
+    finally:
+        pipe = None
+        gc.collect()
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def _process_upload_job(
+    job_id: str,
+    raw: bytes,
+    filename: str,
+    content_type: str,
+    separate_vocals: bool,
+    bpm: float,
+) -> None:
     job = UPLOAD_JOBS[job_id]
     suffix = Path(filename).suffix or ".mp3"
     work_dir = Path(tempfile.mkdtemp(prefix="hm_upload_"))
@@ -324,33 +440,58 @@ def _process_upload_job(job_id: str, raw: bytes, filename: str, content_type: st
         job["step"] = "Đang đo thời lượng file gốc…"
         duration_sec = detect_duration_seconds(raw, suffix)
 
+        melody_src = src_path
+        accomp_src = src_path
         upload_name = filename
         upload_bytes = raw
         upload_ctype = content_type or "application/octet-stream"
         separated = False
-        warning = ""
+        warnings: list[str] = []
 
         if separate_vocals:
             try:
-                vocals_path = _separate_vocals_demucs(src_path, work_dir, job)
+                vocals_path, no_vocals_path = _separate_stems_demucs(src_path, work_dir, job)
+                melody_src = vocals_path
+                accomp_src = no_vocals_path
                 upload_name = f"{Path(filename).stem}_vocals.wav"
                 upload_bytes = vocals_path.read_bytes()
                 upload_ctype = "audio/wav"
                 separated = True
             except Exception as exc:
-                warning = f"Không tách được vocal ({exc}). Đã dùng file gốc."
+                warnings.append(f"Không tách được Demucs ({exc}). Đã dùng file gốc.")
 
+        # Trích MIDI 2 đường (vocal->melody, nhạc nền->chords/drums) để tải về kiểm tra & tái sử dụng
+        midi_info: dict[str, Any] = {}
+        try:
+            midi_dir = MIDI_STORE_DIR / job_id
+            midi_info = _extract_symbolic_midis(melody_src, accomp_src, midi_dir, bpm, job)
+        except Exception as exc:
+            warnings.append(f"Không trích trước được MIDI ({exc}). Sẽ chạy qua node ComfyUI.")
+
+        # Vẫn upload audio lên ComfyUI để fallback nếu cần
         job["step"] = "Đang tải audio lên ComfyUI…"
         comfy_name = _upload_bytes_to_comfy(upload_name, upload_bytes, upload_ctype)
+
+        midi_urls: dict[str, str] = {}
+        if midi_info.get("melody_midi"):
+            midi_urls = {
+                "melody": f"/api/midi/{job_id}/melody",
+                "chord": f"/api/midi/{job_id}/chord",
+                "drums": f"/api/midi/{job_id}/drums",
+            }
+
         job.update({
             "status": "done",
             "step": "Hoàn tất",
+            "job_id": job_id,
             "comfy_name": comfy_name,
             "filename": upload_name,
             "duration": duration_sec,
             "size_bytes": len(upload_bytes),
             "separated": separated,
-            "warning": warning,
+            "midi_urls": midi_urls,
+            "warning": " | ".join(warnings),
+            **midi_info,
         })
     except Exception as exc:
         job.update({"status": "error", "error": str(exc)})
@@ -362,6 +503,7 @@ def _process_upload_job(job_id: str, raw: bytes, filename: str, content_type: st
 async def upload_audio(
     file: UploadFile = File(...),
     separate_vocals: bool = Form(default=True),
+    bpm: float = Form(default=0.0),
 ) -> dict[str, Any]:
     raw = await file.read()
     if not raw:
@@ -371,7 +513,14 @@ async def upload_audio(
     UPLOAD_JOBS[job_id] = {"status": "running", "step": "Đang nhận file…", "filename": filename}
     t = threading.Thread(
         target=_process_upload_job,
-        args=(job_id, raw, filename, file.content_type or "application/octet-stream", bool(separate_vocals)),
+        args=(
+            job_id,
+            raw,
+            filename,
+            file.content_type or "application/octet-stream",
+            bool(separate_vocals),
+            float(bpm or 0.0),
+        ),
         daemon=True,
     )
     t.start()
@@ -384,6 +533,21 @@ async def upload_status(job_id: str) -> dict[str, Any]:
     if job is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ upload.")
     return job
+
+
+@app.get("/api/midi/{job_id}/{kind}")
+async def download_midi(job_id: str, kind: str) -> Response:
+    if kind not in ("melody", "chord", "drums"):
+        raise HTTPException(status_code=400, detail="Loại MIDI không hợp lệ.")
+    safe_id = Path(job_id).name
+    path = MIDI_STORE_DIR / safe_id / f"{kind}.mid"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file MIDI.")
+    return Response(
+        content=path.read_bytes(),
+        media_type="audio/midi",
+        headers={"Content-Disposition": f'attachment; filename="{safe_id}_{kind}.mid"'},
+    )
 
 
 @app.post("/api/generate")
@@ -650,10 +814,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <input id="audioFile" type="file" />
       <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-weight:500;color:var(--text);">
         <input id="separateVocals" type="checkbox" checked style="width:18px;height:18px;" />
-        Tự tách vocal (Demucs GPU) trước khi trích melody
+        Tách 2 đường (Demucs: vocal → melody, nhạc nền → chord/drums)
       </label>
-      <button id="uploadBtn" class="btn-sec" type="button" onclick="uploadRefAudio()">⬆️ Tải lên & xử lý audio</button>
+      <button id="uploadBtn" class="btn-sec" type="button" onclick="uploadRefAudio()">⬆️ Tải lên, tách & xuất MIDI</button>
       <div id="uploadStatus" class="hint">Chưa chọn file gốc.</div>
+      <div id="midiLinks" class="hidden" style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;"></div>
     </div>
     <div class="row">
       <div>
@@ -767,6 +932,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <script>
 let currentTask = 't2m';
 let uploadedComfyName = null;
+let extractedMidis = { melody: null, chord: null, drums: null };
 let pollTimer = null;
 let historyItems = [];
 
@@ -818,16 +984,22 @@ async function uploadRefAudio() {
   const inp = document.getElementById('audioFile');
   const st = document.getElementById('uploadStatus');
   const btn = document.getElementById('uploadBtn');
+  const midiBox = document.getElementById('midiLinks');
   const sep = document.getElementById('separateVocals').checked;
+  const bpm = parseFloat(document.getElementById('bpmInput').value || '0');
   if (!inp.files || !inp.files.length) { st.textContent = 'Hãy chọn một file âm thanh trước.'; return; }
   const f = inp.files[0];
   const fd = new FormData();
   fd.append('file', f);
   fd.append('separate_vocals', sep ? 'true' : 'false');
+  fd.append('bpm', String(bpm));
   btn.disabled = true;
+  midiBox.classList.add('hidden');
+  midiBox.innerHTML = '';
+  extractedMidis = { melody: null, chord: null, drums: null };
   st.textContent = sep
-    ? `Đang gửi "${f.name}" để tách vocal bằng Demucs…`
-    : `Đang tải "${f.name}" lên ComfyUI…`;
+    ? `Đang gửi "${f.name}" để tách 2 đường (Demucs) & trích MIDI…`
+    : `Đang tải "${f.name}" & trích MIDI…`;
   try {
     const r = await fetch('/api/upload', { method: 'POST', body: fd });
     const d = await safeJson(r);
@@ -844,14 +1016,35 @@ async function uploadRefAudio() {
           clearInterval(timer);
           btn.disabled = false;
           uploadedComfyName = pd.comfy_name;
-          const tag = pd.separated ? '🎤 Đã tách vocal' : '🎵 File gốc';
-          let info = `✅ ${tag}: ${pd.comfy_name} (${(pd.size_bytes / 1048576).toFixed(1)} MB)`;
+          extractedMidis = {
+            melody: pd.melody_midi || null,
+            chord: pd.chord_midi || null,
+            drums: pd.drum_midi || null,
+          };
+          const tag = pd.separated ? '🎤 Đã tách 2 đường' : '🎵 File gốc';
+          let info = `✅ ${tag} (${elapsed}s)`;
           if (pd.duration) {
             info += ` • ~${pd.duration}s`;
             document.getElementById('durationInput').value = Math.min(300, pd.duration);
           }
+          if (pd.bpm_detected) {
+            info += ` • BPM=${pd.bpm_detected}`;
+            if (!bpm) document.getElementById('bpmInput').value = pd.bpm_detected;
+          }
+          if (pd.melody_notes !== undefined) {
+            info += ` • ${pd.melody_notes} nốt melody / ${pd.chord_events} hợp âm / ${pd.drum_events} drums`;
+          }
           if (pd.warning) info += ` • ⚠️ ${pd.warning}`;
           st.textContent = info;
+
+          if (pd.midi_urls && pd.midi_urls.melody) {
+            midiBox.innerHTML = `
+              <a class="dl-link" href="${pd.midi_urls.melody}" download>🎹 Tải melody.mid</a>
+              <a class="dl-link" href="${pd.midi_urls.chord}" download>🎼 Tải chord.mid</a>
+              <a class="dl-link" href="${pd.midi_urls.drums}" download>🥁 Tải drums.mid</a>
+            `;
+            midiBox.classList.remove('hidden');
+          }
         } else if (pd.status === 'error') {
           clearInterval(timer);
           btn.disabled = false;
@@ -870,7 +1063,7 @@ async function uploadRefAudio() {
 }
 
 async function startGenerate() {
-  if (currentTask === 'cover' && !uploadedComfyName) {
+  if (currentTask === 'cover' && !extractedMidis.melody && !uploadedComfyName) {
     showStatus('Hãy tải lên file âm thanh gốc trước khi Cover.', 'err');
     return;
   }
@@ -880,6 +1073,9 @@ async function startGenerate() {
     tags: document.getElementById('tagsInput').value.trim() || 'pop, piano, vocal',
     model_version: document.getElementById('modelVersion').value,
     cover_audio: currentTask === 'cover' ? uploadedComfyName : null,
+    melody_midi: currentTask === 'cover' ? extractedMidis.melody : null,
+    chord_midi: currentTask === 'cover' ? extractedMidis.chord : null,
+    drum_midi: currentTask === 'cover' ? extractedMidis.drums : null,
     topic: document.getElementById('topicInput').value.trim(),
     genre: document.getElementById('genreInput').value.trim(),
     instrument: document.getElementById('instrumentInput').value.trim(),
