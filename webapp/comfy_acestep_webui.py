@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """Lightweight, iPhone-friendly FastAPI Web UI backed by a local ComfyUI server.
 
-Connects to ComfyUI HTTP API (default http://127.0.0.1:8188) and submits the
-official ACE-Step 1.5 XL-Turbo workflow (UNETLoader -> ModelSamplingAuraFlow,
-DualCLIPLoader -> TextEncodeAceStepAudio1.5, EmptyAceStep1.5LatentAudio,
-KSampler, VAEDecodeAudio, SaveAudioAdvanced).
+Supports both:
+- Text-to-Music (EmptyAceStep1.5LatentAudio)
+- Audio-to-Audio Cover (LoadAudio -> VAEEncodeAudio -> KSampler denoise)
+with optional auto BPM / Keyscale / Duration detection via librosa.
 """
 
 from __future__ import annotations
 
 import os
 import random
+import tempfile
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
@@ -40,6 +41,8 @@ app = FastAPI(title="ACE-Step 1.5 Mobile Web UI")
 
 
 class GenerateRequest(BaseModel):
+    mode: str = Field(default="generate")  # "generate" or "cover"
+    cover_audio: str | None = Field(default=None)
     tags: str = Field(..., min_length=1, max_length=4000)
     lyrics: str = Field(default="", max_length=8000)
     duration: float = Field(default=60.0, ge=5.0, le=600.0)
@@ -51,7 +54,7 @@ class GenerateRequest(BaseModel):
     steps: int = Field(default=8, ge=1, le=100)
     cfg: float = Field(default=1.0, ge=0.0, le=20.0)
     shift: float = Field(default=3.0, ge=0.0, le=20.0)
-    denoise: float = Field(default=1.0, ge=0.0, le=1.0)
+    denoise: float = Field(default=1.0, ge=0.05, le=1.0)
     generate_audio_codes: bool = Field(default=True)
     audio_format: str = Field(default="mp3")
     dit_model: str = Field(default=DEFAULT_DIT)
@@ -60,10 +63,58 @@ class GenerateRequest(BaseModel):
     vae_name: str = Field(default=DEFAULT_VAE)
 
 
+def detect_audio_metadata(file_bytes: bytes, suffix: str) -> dict[str, Any]:
+    """Best-effort detection of duration, BPM, and keyscale using librosa."""
+    meta: dict[str, Any] = {}
+    tmp_path: Path | None = None
+    try:
+        import librosa
+        import numpy as np
+
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
+            tf.write(file_bytes)
+            tmp_path = Path(tf.name)
+
+        dur = float(librosa.get_duration(path=str(tmp_path)))
+        if dur > 0 and np.isfinite(dur):
+            meta["duration"] = min(600, max(5, int(round(dur))))
+
+        y, sr = librosa.load(str(tmp_path), sr=22050, mono=True, duration=180.0)
+        tempo_arr, _ = librosa.beat.beat_track(y=y, sr=sr)
+        bpm = int(round(float(np.atleast_1d(tempo_arr)[0])))
+        if bpm > 0:
+            meta["bpm"] = max(50, min(bpm, 220))
+
+        chroma = librosa.feature.chroma_cqt(y=y, sr=sr).mean(axis=1)
+        maj_p = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
+        min_p = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+        names = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+        best_score, best_key = -1.0, ""
+        for i in range(12):
+            sm = float(np.corrcoef(chroma, np.roll(maj_p, i))[0, 1])
+            if sm > best_score:
+                best_score, best_key = sm, f"{names[i]} major"
+            sn = float(np.corrcoef(chroma, np.roll(min_p, i))[0, 1])
+            if sn > best_score:
+                best_score, best_key = sn, f"{names[i]} minor"
+        if best_key:
+            meta["keyscale"] = best_key
+    except Exception as exc:
+        meta["detect_error"] = str(exc)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return meta
+
+
 def build_acestep_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
-    """Build ComfyUI API prompt graph matching official audio_ace_step1_5_xl_turbo.json."""
+    """Build ComfyUI API prompt graph for Text-to-Music or Audio Cover."""
+    is_cover = req.mode == "cover" and bool(req.cover_audio)
     quality = "V0" if req.audio_format == "mp3" else "default"
-    return {
+    gen_codes = False if is_cover else req.generate_audio_codes
+    denoise = req.denoise if is_cover else 1.0
+
+    workflow: dict[str, Any] = {
         "104": {
             "class_type": "UNETLoader",
             "inputs": {
@@ -105,7 +156,7 @@ def build_acestep_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
                 "timesignature": req.timesignature,
                 "language": req.language,
                 "keyscale": req.keyscale,
-                "generate_audio_codes": req.generate_audio_codes,
+                "generate_audio_codes": gen_codes,
                 "cfg_scale": 2.0,
                 "temperature": 0.85,
                 "top_p": 0.9,
@@ -119,13 +170,6 @@ def build_acestep_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
                 "conditioning": ["94", 0],
             },
         },
-        "98": {
-            "class_type": "EmptyAceStep1.5LatentAudio",
-            "inputs": {
-                "seconds": float(req.duration),
-                "batch_size": 1,
-            },
-        },
         "3": {
             "class_type": "KSampler",
             "inputs": {
@@ -137,8 +181,8 @@ def build_acestep_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
                 "scheduler": "simple",
                 "positive": ["94", 0],
                 "negative": ["47", 0],
-                "latent_image": ["98", 0],
-                "denoise": req.denoise,
+                "latent_image": ["201", 0] if is_cover else ["98", 0],
+                "denoise": denoise,
             },
         },
         "18": {
@@ -152,12 +196,32 @@ def build_acestep_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
             "class_type": "SaveAudioAdvanced",
             "inputs": {
                 "audio": ["18", 0],
-                "filename_prefix": "audio/ACE_Step1.5_webui",
+                "filename_prefix": "audio/ACE_Step1.5_cover" if is_cover else "audio/ACE_Step1.5_webui",
                 "format": req.audio_format,
                 "quality": quality,
             },
         },
     }
+
+    if is_cover:
+        workflow["200"] = {
+            "class_type": "LoadAudio",
+            "inputs": {"audio": req.cover_audio},
+        }
+        workflow["201"] = {
+            "class_type": "VAEEncodeAudio",
+            "inputs": {"audio": ["200", 0], "vae": ["106", 0]},
+        }
+    else:
+        workflow["98"] = {
+            "class_type": "EmptyAceStep1.5LatentAudio",
+            "inputs": {
+                "seconds": float(req.duration),
+                "batch_size": 1,
+            },
+        }
+
+    return workflow
 
 
 @app.get("/api/health")
@@ -172,19 +236,47 @@ async def health() -> dict[str, Any]:
             "comfyui": "online",
             "running": len(qdata.get("queue_running", [])),
             "pending": len(qdata.get("queue_pending", [])),
-            "defaults": {
-                "dit_model": DEFAULT_DIT,
-                "clip_name1": DEFAULT_CLIP1,
-                "clip_name2": DEFAULT_CLIP2,
-                "vae_name": DEFAULT_VAE,
-            },
         }
     except Exception as exc:
         return {"comfyui": "offline", "error": str(exc)}
 
 
+@app.post("/api/upload")
+async def upload_audio(file: UploadFile = File(...)) -> dict[str, Any]:
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="File rỗng.")
+    safe_name = Path(file.filename or "audio.mp3").name
+    suffix = Path(safe_name).suffix or ".mp3"
+    content_type = file.content_type or "audio/mpeg"
+
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            resp = await client.post(
+                f"{COMFY_URL}/upload/image",
+                files={"image": (safe_name, content, content_type)},
+                data={"overwrite": "true", "type": "input"},
+            )
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=resp.status_code, detail=resp.text)
+            data = resp.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Không upload được lên ComfyUI: {exc}") from exc
+
+    meta = detect_audio_metadata(content, suffix)
+    return {
+        "name": data.get("name", safe_name),
+        "subfolder": data.get("subfolder", ""),
+        **meta,
+    }
+
+
 @app.post("/api/generate")
 async def generate(req: GenerateRequest) -> dict[str, Any]:
+    if req.mode == "cover" and not req.cover_audio:
+        raise HTTPException(status_code=400, detail="Hãy tải lên file âm thanh gốc để cover.")
     seed = req.seed if req.seed >= 0 else random.randint(0, 2**32 - 1)
     workflow = build_acestep_workflow(req, seed)
     try:
@@ -202,6 +294,7 @@ async def generate(req: GenerateRequest) -> dict[str, Any]:
         "prompt_id": data.get("prompt_id"),
         "seed": seed,
         "number": data.get("number"),
+        "mode": req.mode,
     }
 
 
@@ -337,6 +430,31 @@ async def index() -> str:
   }}
   .badge.ok {{ color: var(--ok); border-color: rgba(34,197,94,.4); }}
   .badge.err {{ color: var(--err); border-color: rgba(239,68,68,.4); }}
+  .tabs {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    padding: 5px;
+    background: #0b0f14;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    margin-bottom: 14px;
+  }}
+  .tab {{
+    padding: 10px;
+    border: 0;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 15px;
+    font-weight: 700;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }}
+  .tab.active {{
+    background: var(--accent);
+    color: #fff;
+  }}
   .card {{
     background: var(--card);
     border: 1px solid var(--border);
@@ -344,6 +462,15 @@ async def index() -> str:
     padding: 14px;
     margin-bottom: 14px;
   }}
+  .cover-box {{
+    display: none;
+    background: #0b0f14;
+    border: 1px dashed var(--border);
+    border-radius: 12px;
+    padding: 12px;
+    margin-bottom: 12px;
+  }}
+  .cover-box.show {{ display: block; }}
   label {{
     display: block;
     font-size: 13px;
@@ -362,6 +489,15 @@ async def index() -> str:
     font-family: inherit;
     margin-bottom: 12px;
   }}
+  input[type="file"] {{
+    padding: 8px;
+    font-size: 14px;
+    margin-bottom: 8px;
+  }}
+  input[type="range"] {{
+    padding: 0;
+    margin-bottom: 6px;
+  }}
   textarea {{ min-height: 82px; resize: vertical; }}
   textarea.lyrics {{ min-height: 130px; }}
   .grid {{
@@ -369,6 +505,8 @@ async def index() -> str:
     grid-template-columns: 1fr 1fr;
     gap: 10px;
   }}
+  .hint {{ font-size: 12px; color: var(--muted); margin-bottom: 8px; }}
+  .hint.ok {{ color: var(--ok); }}
   .btn {{
     width: 100%;
     padding: 14px;
@@ -423,6 +561,21 @@ async def index() -> str:
   </header>
 
   <div class="card">
+    <div class="tabs">
+      <button id="tab-gen" class="tab active" type="button">Tạo nhạc</button>
+      <button id="tab-cover" class="tab" type="button">Cover từ Audio</button>
+    </div>
+
+    <div id="cover-box" class="cover-box">
+      <label for="audio-file">Chọn bài hát gốc (.mp3, .wav, .flac, .m4a)</label>
+      <input id="audio-file" type="file" accept="audio/*" />
+      <div id="upload-status" class="hint">Chưa tải file nào lên.</div>
+
+      <label for="denoise">Mức độ biến đổi (Denoise): <span id="denoise-val">0.75</span></label>
+      <input id="denoise" type="range" min="0.10" max="1.00" step="0.05" value="0.75" />
+      <div class="hint" style="margin-bottom:0;">Thấp (0.3–0.6): bám sát bài gốc · Cao (0.7–0.9): phối lại mạnh hơn</div>
+    </div>
+
     <label for="tags">Mô tả bài hát (Tags / Style)</label>
     <textarea id="tags" placeholder="warm indie pop, acoustic guitar, soft male vocal, 95 BPM">warm acoustic ballad, soft guitar, gentle piano, emotional vocal</textarea>
 
@@ -501,7 +654,7 @@ async def index() -> str:
       <input id="vae_name" value="{DEFAULT_VAE}" />
       <label style="display:flex;align-items:center;gap:8px;font-weight:500;">
         <input id="gen_codes" type="checkbox" checked style="width:auto;margin:0;" />
-        Bật generate_audio_codes (LM)
+        Bật generate_audio_codes (tự tắt khi Cover)
       </label>
     </details>
 
@@ -517,7 +670,61 @@ async def index() -> str:
 
 <script>
 const $ = (id) => document.getElementById(id);
+let mode = 'generate';
+let uploadedAudioName = null;
 let polling = null;
+
+function setMode(next) {{
+  mode = next;
+  $('tab-gen').classList.toggle('active', mode === 'generate');
+  $('tab-cover').classList.toggle('active', mode === 'cover');
+  $('cover-box').classList.toggle('show', mode === 'cover');
+  $('go').textContent = mode === 'cover' ? 'Tạo bản Cover' : 'Tạo nhạc';
+  $('gen_codes').checked = mode === 'generate';
+  $('gen_codes').disabled = mode === 'cover';
+}}
+
+$('tab-gen').addEventListener('click', () => setMode('generate'));
+$('tab-cover').addEventListener('click', () => setMode('cover'));
+$('denoise').addEventListener('input', () => {{
+  $('denoise-val').textContent = Number($('denoise').value).toFixed(2);
+}});
+
+$('audio-file').addEventListener('change', async (e) => {{
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  const st = $('upload-status');
+  st.textContent = `Đang tải "${{file.name}}" lên & phân tích BPM/Key…`;
+  st.className = 'hint';
+  uploadedAudioName = null;
+  const fd = new FormData();
+  fd.append('file', file);
+  try {{
+    const r = await fetch('/api/upload', {{ method: 'POST', body: fd }});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || 'Upload thất bại');
+    uploadedAudioName = d.name;
+    let info = `Đã tải: ${{d.name}}`;
+    if (d.duration) {{
+      $('duration').value = d.duration;
+      info += ` · ${{d.duration}}s`;
+    }}
+    if (d.bpm) {{
+      $('bpm').value = d.bpm;
+      info += ` · ${{d.bpm}} BPM`;
+    }}
+    if (d.keyscale) {{
+      $('keyscale').value = d.keyscale;
+      info += ` · ${{d.keyscale}}`;
+    }}
+    st.textContent = info;
+    st.className = 'hint ok';
+  }} catch (err) {{
+    st.textContent = `Lỗi upload: ${{err.message}}`;
+    st.className = 'hint';
+    st.style.color = 'var(--err)';
+  }}
+}});
 
 async function checkHealth() {{
   try {{
@@ -571,7 +778,7 @@ async function pollJob(promptId, title, startedAt) {{
       $('status').textContent = `Đang xếp hàng (#${{d.position || 1}})… ${{secs}}s`;
       $('status').className = 'status';
     }} else {{
-      $('status').textContent = `Đang tạo nhạc trên GPU… ${{secs}}s`;
+      $('status').textContent = `Đang xử lý trên GPU… ${{secs}}s`;
       $('status').className = 'status';
     }}
   }} catch (e) {{
@@ -580,7 +787,15 @@ async function pollJob(promptId, title, startedAt) {{
 }}
 
 $('go').addEventListener('click', async () => {{
+  if (mode === 'cover' && !uploadedAudioName) {{
+    $('status').textContent = 'Hãy chọn file âm thanh gốc ở mục Cover trước.';
+    $('status').className = 'status err';
+    return;
+  }}
   const payload = {{
+    mode,
+    cover_audio: mode === 'cover' ? uploadedAudioName : null,
+    denoise: mode === 'cover' ? Number($('denoise').value) : 1.0,
     tags: $('tags').value.trim(),
     lyrics: $('lyrics').value,
     duration: Number($('duration').value) || 60,
@@ -593,7 +808,7 @@ $('go').addEventListener('click', async () => {{
     seed: Number($('seed').value),
     cfg: Number($('cfg').value),
     shift: Number($('shift').value) || 3.0,
-    generate_audio_codes: $('gen_codes').checked,
+    generate_audio_codes: mode === 'cover' ? false : $('gen_codes').checked,
     dit_model: $('dit_model').value.trim(),
     clip_name1: $('clip_name1').value.trim(),
     clip_name2: $('clip_name2').value.trim(),
@@ -616,7 +831,8 @@ $('go').addEventListener('click', async () => {{
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || 'Gửi yêu cầu thất bại');
     const startedAt = Date.now();
-    const label = `${{payload.bpm}} BPM · ${{payload.keyscale}} · seed ${{d.seed}}`;
+    const tag = mode === 'cover' ? `Cover (denoise ${{payload.denoise.toFixed(2)}})` : 'Tạo mới';
+    const label = `${{tag}} · ${{payload.bpm}} BPM · ${{payload.keyscale}} · seed ${{d.seed}}`;
     if (polling) clearInterval(polling);
     polling = setInterval(() => pollJob(d.prompt_id, label, startedAt), 2000);
     pollJob(d.prompt_id, label, startedAt);
