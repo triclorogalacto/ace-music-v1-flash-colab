@@ -3,7 +3,7 @@
 [![Hugging Face Model](https://img.shields.io/badge/Hugging%20Face-ACE--Music--V1--Flash-FFD21E?logo=huggingface&logoColor=black)](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash)
 [![Upstream GitHub](https://img.shields.io/badge/GitHub-ACE--Music%2FACE--Music--V1--Flash-181717?logo=github)](https://github.com/ACE-Music/ACE-Music-V1-Flash)
 
-Repository này cung cấp **6 notebook** cho Google Colab & Kaggle (không dùng Google Drive):
+Repository này cung cấp **7 notebook** cho Google Colab & Kaggle (không dùng Google Drive):
 
 | Notebook | Mục đích | Cách hoạt động |
 | --- | --- | --- |
@@ -12,7 +12,8 @@ Repository này cung cấp **6 notebook** cho Google Colab & Kaggle (không dùn
 | [**ComfyUI_ACE_Step_1_5_XL_Turbo_Colab.ipynb**](./ComfyUI_ACE_Step_1_5_XL_Turbo_Colab.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/ComfyUI_ACE_Step_1_5_XL_Turbo_Colab.ipynb) | **Hướng 3:** **ACE-Step 1.5 XL-Turbo** trên **ComfyUI** + **FastAPI Mobile UI** (tối ưu **iPhone**) | Chạy ComfyUI nền (`--lowvram`) + tách vocal **Demucs (GPU)** + mở giao diện **FastAPI** siêu nhẹ qua Cloudflare Tunnel |
 | [**MuLaCover_Colab.ipynb**](./MuLaCover_Colab.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/MuLaCover_Colab.ipynb) | **Hướng 4:** **HeartMuLa / MuLaCover** + **FastAPI Mobile UI** (tối ưu **iPhone**) | Tách giai điệu/hợp âm symbolic (YourMT3 + ChordNet) rồi cover/remix từ audio gốc + lời mới *(weights & outputs phi thương mại theo `MODEL_LICENSE`)* |
 | [**HeartMuLa_Kaggle.ipynb**](./HeartMuLa_Kaggle.ipynb) [![Open In Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/triclorogalacto/ace-music-v1-flash-colab/blob/main/HeartMuLa_Kaggle.ipynb) | **Hướng 5 (Kaggle):** **HeartMuLa-oss-3B** tối ưu cho **`GPU T4 x2` / `P100`** | Tự tách `HeartMuLa` (`cuda:0`, `fp16`) & `HeartCodec` (`cuda:1`, `fp32`), cache `/tmp` tránh đầy `/kaggle/working` *(Apache 2.0)* |
-| [**YuE2_ComfyUI_Colab.ipynb**](./YuE2_ComfyUI_Colab.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/YuE2_ComfyUI_Colab.ipynb) | **Hướng 6:** **YuE2** trên **ComfyUI** + **FastAPI Mobile UI** (T2M & Cover, tối ưu **iPhone**) | T2M (`YuE2GenerateABC` → `YuE2GenerateMusic`) & Cover (`SheetSage2AudioToABC` hoặc dán sẵn ABC → `YuE2GenerateMusic`), chạy nền `--lowvram` qua Cloudflare Tunnel |
+| [**YuE2_ComfyUI_Colab.ipynb**](./YuE2_ComfyUI_Colab.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/YuE2_ComfyUI_Colab.ipynb) | **Hướng 6 (Colab):** **YuE2** trên **ComfyUI** + **FastAPI Mobile UI** (T2M & Cover, tối ưu **iPhone**) | T2M (`YuE2GenerateABC` → `YuE2GenerateMusic`) & Cover (`SheetSage2AudioToABC` hoặc dán sẵn ABC → `YuE2GenerateMusic`), chạy nền `--lowvram` qua Cloudflare Tunnel |
+| [**YuE2_ComfyUI_Kaggle.ipynb**](./YuE2_ComfyUI_Kaggle.ipynb) [![Open In Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/triclorogalacto/ace-music-v1-flash-colab/blob/main/YuE2_ComfyUI_Kaggle.ipynb) | **Hướng 6 (Kaggle):** **YuE2** trên **ComfyUI** + **FastAPI Mobile UI** (tối ưu **T4 x2 / P100**) | Cài ComfyUI & model trong `/tmp` tránh đầy `/kaggle/working`, xuất audio thẳng vào `/kaggle/working/outputs` |
 
 ## Yêu cầu GPU trên Google Colab
 
@@ -56,6 +57,7 @@ python scripts/generate_song.py \
 ├── MuLaCover_Colab.ipynb                   # Hướng 4: HeartMuLa / MuLaCover + FastAPI Mobile UI
 ├── HeartMuLa_Kaggle.ipynb                  # Hướng 5: HeartMuLa-oss-3B tối ưu Kaggle (T4 x2 / P100)
 ├── YuE2_ComfyUI_Colab.ipynb                # Hướng 6: YuE2 + ComfyUI (--lowvram) + FastAPI Mobile UI
+├── YuE2_ComfyUI_Kaggle.ipynb               # Hướng 6 (Kaggle): YuE2 + ComfyUI tối ưu /tmp (T4 x2 / P100)
 ├── webapp/
 │   ├── comfy_acestep_webui.py              # FastAPI Mobile Web UI nối với ComfyUI API
 │   ├── mulacover_webui.py                  # FastAPI Mobile Web UI cho MuLaCover
