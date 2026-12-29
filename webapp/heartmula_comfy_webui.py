@@ -137,12 +137,15 @@ def build_heartmula_workflow(req: GenerateRequest, seed: int, decode_seed: int) 
                 "audio": req.cover_audio,
             },
         }
+        dtype = (req.mulacover_dtype or DEFAULT_MULACOVER_DTYPE).strip().lower()
+        if dtype not in ("bfloat16", "float16", "float32"):
+            dtype = "float16"
         workflow["11"] = {
             "class_type": "T8MuLaCoverModelLoader",
             "inputs": {
                 "model_root": req.mulacover_root,
                 "device": "auto",
-                "dtype": req.mulacover_dtype,
+                "dtype": dtype,
                 "lazy_load": True,
             },
         }
@@ -242,7 +245,12 @@ async def health() -> dict[str, Any]:
             r = await client.get(f"{COMFY_URL}/system_stats")
             r.raise_for_status()
             stats = r.json()
-        return {"ok": True, "comfyui": COMFY_URL, "devices": stats.get("devices", [])}
+        return {
+            "ok": True,
+            "comfyui": COMFY_URL,
+            "devices": stats.get("devices", []),
+            "default_dtype": DEFAULT_MULACOVER_DTYPE,
+        }
     except Exception as exc:
         return {"ok": False, "comfyui": COMFY_URL, "error": str(exc)}
 
@@ -578,6 +586,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <input id="octInput" type="number" min="-2" max="2" value="0" />
       </div>
     </div>
+    <div class="field">
+      <label for="mulacoverDtype">Độ chính xác (dtype — MuLaCover)</label>
+      <select id="mulacoverDtype">
+        <option value="bfloat16">bfloat16 — Khớp bản gốc/cloud (chậm hơn trên T4)</option>
+        <option value="float16" selected>float16 — Nhanh trên T4/P100 (dễ trôi nhịp bài dài)</option>
+        <option value="float32">float32 — Chính xác nhất (tốn VRAM, dễ OOM trên T4)</option>
+      </select>
+    </div>
     <div class="hint">Mẹo: giọng nam hát quá cao → thử <code>Dịch cung = -12</code>; giọng nữ thấp → <code>+12</code>.</div>
   </div>
 
@@ -679,13 +695,23 @@ function switchTab(tab) {
   document.getElementById('topkInput').value = tab === 'cover' ? '250' : '50';
 }
 
+let dtypeInitialized = false;
 async function checkHealth() {
   const badge = document.getElementById('healthBadge');
   try {
     const r = await fetch('/api/health');
     const d = await safeJson(r);
-    if (d.ok) { badge.textContent = 'ComfyUI sẵn sàng'; badge.className = 'badge ok'; }
-    else { badge.textContent = 'ComfyUI chưa sẵn sàng'; badge.className = 'badge err'; }
+    if (d.ok) {
+      badge.textContent = 'ComfyUI sẵn sàng';
+      badge.className = 'badge ok';
+      if (!dtypeInitialized && d.default_dtype) {
+        document.getElementById('mulacoverDtype').value = d.default_dtype;
+        dtypeInitialized = true;
+      }
+    } else {
+      badge.textContent = 'ComfyUI chưa sẵn sàng';
+      badge.className = 'badge err';
+    }
   } catch (e) {
     badge.textContent = 'Mất kết nối'; badge.className = 'badge err';
   }
@@ -737,6 +763,7 @@ async function startGenerate() {
     bpm: parseFloat(document.getElementById('bpmInput').value || '0'),
     semitone_shift: parseInt(document.getElementById('semiInput').value || '0', 10),
     octave_shift: parseInt(document.getElementById('octInput').value || '0', 10),
+    mulacover_dtype: document.getElementById('mulacoverDtype').value,
     duration_seconds: parseInt(document.getElementById('durationInput').value || '60', 10),
     audio_format: document.getElementById('audioFormat').value,
     seed: parseInt(document.getElementById('seedInput').value || '-1', 10),
