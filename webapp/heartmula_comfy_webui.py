@@ -338,14 +338,84 @@ def _separate_stems_demucs(input_path: Path, work_dir: Path, job: dict[str, Any]
     raise RuntimeError(f"Demucs lỗi: {last_err}")
 
 
+def _extract_melody_pyin(audio_path: Path, bpm: float) -> Any:
+    """Extract clean monophonic vocal melody as (N, 3) 16th-note triplets using librosa.pyin."""
+    import librosa
+    import numpy as np
+    import torch
+
+    sr = 16000
+    hop_length = 256
+    y, _ = librosa.load(str(audio_path), sr=sr, mono=True)
+    if y.size == 0:
+        return torch.zeros((0, 3), dtype=torch.long)
+
+    f0, voiced_flag, voiced_probs = librosa.pyin(
+        y,
+        fmin=librosa.note_to_hz("C2"),
+        fmax=librosa.note_to_hz("C6"),
+        sr=sr,
+        frame_length=2048,
+        hop_length=hop_length,
+    )
+    frame_sec = hop_length / float(sr)
+    probs = np.nan_to_num(voiced_probs, nan=0.0)
+    voiced = (~np.isnan(f0)) & (voiced_flag | (probs >= 0.4))
+
+    pitches = np.full(len(f0), -1, dtype=int)
+    pitches[voiced] = np.clip(np.rint(librosa.hz_to_midi(f0[voiced])).astype(int), 36, 96)
+
+    # Group contiguous same-pitch segments
+    raw_notes: list[list[float]] = []
+    i = 0
+    n = len(pitches)
+    while i < n:
+        p = int(pitches[i])
+        if p < 0:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and int(pitches[j]) == p:
+            j += 1
+        onset_s = i * frame_sec
+        offset_s = j * frame_sec
+        if offset_s - onset_s >= 0.08:
+            if raw_notes and raw_notes[-1][1] == p and (onset_s - raw_notes[-1][2]) <= 0.05:
+                raw_notes[-1][2] = offset_s
+            else:
+                raw_notes.append([onset_s, p, offset_s])
+        i = j
+
+    # Quantize onto SymbolicCondition's 16th-note grid (bpm / 15 ticks per second)
+    triplets: list[tuple[int, int, int]] = []
+    for onset_s, p, offset_s in raw_notes:
+        start = int(np.floor(onset_s * bpm / 15.0 + 0.5))
+        end = int(np.floor(offset_s * bpm / 15.0 + 0.5))
+        dur = max(1, end - start)
+        if triplets:
+            prev_s, prev_p, prev_d = triplets[-1]
+            if start < prev_s + prev_d:
+                if start <= prev_s:
+                    if dur > prev_d:
+                        triplets[-1] = (prev_s, int(p), dur)
+                    continue
+                triplets[-1] = (prev_s, prev_p, max(1, start - prev_s))
+        triplets.append((start, int(p), dur))
+
+    if not triplets:
+        return torch.zeros((0, 3), dtype=torch.long)
+    return torch.tensor(triplets, dtype=torch.long)
+
+
 def _extract_symbolic_midis(
     melody_audio: Path,
     accomp_audio: Path,
     midi_dir: Path,
     bpm: float,
     job: dict[str, Any],
+    melody_extractor: str = "pyin",
 ) -> dict[str, Any]:
-    """Extract melody from vocals and chords/drums from accompaniment, saving 3 MIDI files."""
+    """Extract melody (pyin or YourMT3) and chords/drums (ChordNet/YourMT3), saving 3 MIDI files."""
     import gc
 
     node_dir = Path(DEFAULT_MULACOVER_NODE_DIR)
@@ -359,6 +429,10 @@ def _extract_symbolic_midis(
     import torch
     from mulacover import MuLaCoverGenPipeline
     from mulacover.symbolic import SymbolicCondition
+
+    extractor = (melody_extractor or "pyin").strip().lower()
+    if extractor not in ("pyin", "yourmt3"):
+        extractor = "pyin"
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     main_dtype = torch.float32 if device.type == "cpu" else torch.float16
@@ -377,35 +451,36 @@ def _extract_symbolic_midis(
             lazy_load=True,
         )
 
-        # 1) Trích chords + drums + BPM từ nhạc nền TRƯỚC (khi auto BPM=0, đo trên nhạc nền có trống/nhịp
-        #    chuẩn hơn rất nhiều so với đo trên vocals.wav không có trống).
-        if accomp_audio.resolve() != melody_audio.resolve():
-            job["step"] = "Đang đo BPM & trích hợp âm / drums từ nhạc nền…"
-            acc_inputs: dict[str, Any] = {"ref_audio": str(accomp_audio)}
-            if bpm > 0:
-                acc_inputs["bpm"] = float(bpm)
-            cond_acc = pipe._symbolic_condition(acc_inputs)
+        # 1) Trích chords + drums + BPM từ nhạc nền (hoặc file gốc nếu không tách Demucs)
+        job["step"] = "Đang đo BPM & trích hợp âm / drums…"
+        acc_inputs: dict[str, Any] = {"ref_audio": str(accomp_audio)}
+        if bpm > 0:
+            acc_inputs["bpm"] = float(bpm)
+        cond_acc = pipe._symbolic_condition(acc_inputs)
+        final_bpm = float(bpm) if bpm > 0 else float(cond_acc.bpm or 120.0)
 
-            job["step"] = "Đang trích melody từ vocal…"
-            mel_inputs: dict[str, Any] = {"ref_audio": str(melody_audio)}
-            if bpm > 0:
-                mel_inputs["bpm"] = float(bpm)
-            elif getattr(cond_acc, "bpm", None):
-                mel_inputs["bpm"] = float(cond_acc.bpm)
+        # 2) Trích melody từ vocals.wav (hoặc file gốc)
+        if extractor == "pyin":
+            job["step"] = f"Đang trích melody giọng hát (pyin @ {final_bpm:.1f} BPM)…"
+            melody_tensor = _extract_melody_pyin(melody_audio, final_bpm)
+            combined = SymbolicCondition(
+                melody=melody_tensor,
+                chords=cond_acc.chords,
+                drums=cond_acc.drums,
+                bpm=final_bpm,
+            )
+        elif accomp_audio.resolve() != melody_audio.resolve():
+            job["step"] = f"Đang trích melody (YourMT3 @ {final_bpm:.1f} BPM)…"
+            mel_inputs: dict[str, Any] = {"ref_audio": str(melody_audio), "bpm": final_bpm}
             cond_mel = pipe._symbolic_condition(mel_inputs)
-
             combined = SymbolicCondition(
                 melody=cond_mel.melody,
                 chords=cond_acc.chords,
                 drums=cond_acc.drums,
-                bpm=cond_acc.bpm if cond_acc.bpm is not None else cond_mel.bpm,
+                bpm=final_bpm,
             )
         else:
-            job["step"] = "Đang đo BPM & trích melody / hợp âm / drums…"
-            mel_inputs = {"ref_audio": str(melody_audio)}
-            if bpm > 0:
-                mel_inputs["bpm"] = float(bpm)
-            combined = pipe._symbolic_condition(mel_inputs)
+            combined = cond_acc
 
         midi_dir.mkdir(parents=True, exist_ok=True)
         paths = combined.save_midi(midi_dir)
@@ -417,6 +492,7 @@ def _extract_symbolic_midis(
             "melody_notes": int(len(combined.melody)),
             "chord_events": int(len(combined.chords)),
             "drum_events": int(len(combined.drums)),
+            "melody_extractor": extractor,
         }
     finally:
         pipe = None
@@ -435,6 +511,7 @@ def _process_upload_job(
     content_type: str,
     separate_vocals: bool,
     bpm: float,
+    melody_extractor: str = "pyin",
 ) -> None:
     job = UPLOAD_JOBS[job_id]
     suffix = Path(filename).suffix or ".mp3"
@@ -469,7 +546,9 @@ def _process_upload_job(
         midi_info: dict[str, Any] = {}
         try:
             midi_dir = MIDI_STORE_DIR / job_id
-            midi_info = _extract_symbolic_midis(melody_src, accomp_src, midi_dir, bpm, job)
+            midi_info = _extract_symbolic_midis(
+                melody_src, accomp_src, midi_dir, bpm, job, melody_extractor=melody_extractor
+            )
         except Exception as exc:
             warnings.append(f"Không trích trước được MIDI ({exc}). Sẽ chạy qua node ComfyUI.")
 
@@ -509,6 +588,7 @@ async def upload_audio(
     file: UploadFile = File(...),
     separate_vocals: bool = Form(default=True),
     bpm: float = Form(default=0.0),
+    melody_extractor: str = Form(default="pyin"),
 ) -> dict[str, Any]:
     raw = await file.read()
     if not raw:
@@ -525,11 +605,17 @@ async def upload_audio(
             file.content_type or "application/octet-stream",
             bool(separate_vocals),
             float(bpm or 0.0),
+            (melody_extractor or "pyin").strip().lower(),
         ),
         daemon=True,
     )
     t.start()
-    return {"ok": True, "job_id": job_id, "separate_vocals": bool(separate_vocals)}
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "separate_vocals": bool(separate_vocals),
+        "melody_extractor": (melody_extractor or "pyin").strip().lower(),
+    }
 
 
 @app.get("/api/upload/{job_id}")
@@ -821,6 +907,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <input id="separateVocals" type="checkbox" checked style="width:18px;height:18px;" />
         Tách 2 đường (Demucs: vocal → melody, nhạc nền → chord/drums)
       </label>
+      <div class="field">
+        <label for="melodyExtractor">Bộ trích Melody từ vocal</label>
+        <select id="melodyExtractor">
+          <option value="pyin" selected>librosa pYIN — Bắt sát giọng hát (khuyên dùng khi YourMT3 mất nốt)</option>
+          <option value="yourmt3">YourMT3 — Mặc định MuLaCover (lọc program==100)</option>
+        </select>
+      </div>
       <button id="uploadBtn" class="btn-sec" type="button" onclick="uploadRefAudio()">⬆️ Tải lên, tách & xuất MIDI</button>
       <div id="uploadStatus" class="hint">Chưa chọn file gốc.</div>
       <div id="midiLinks" class="hidden" style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;"></div>
@@ -992,19 +1085,21 @@ async function uploadRefAudio() {
   const midiBox = document.getElementById('midiLinks');
   const sep = document.getElementById('separateVocals').checked;
   const bpm = parseFloat(document.getElementById('bpmInput').value || '0');
+  const melExt = document.getElementById('melodyExtractor').value;
   if (!inp.files || !inp.files.length) { st.textContent = 'Hãy chọn một file âm thanh trước.'; return; }
   const f = inp.files[0];
   const fd = new FormData();
   fd.append('file', f);
   fd.append('separate_vocals', sep ? 'true' : 'false');
   fd.append('bpm', String(bpm));
+  fd.append('melody_extractor', melExt);
   btn.disabled = true;
   midiBox.classList.add('hidden');
   midiBox.innerHTML = '';
   extractedMidis = { melody: null, chord: null, drums: null };
   st.textContent = sep
-    ? `Đang gửi "${f.name}" để tách 2 đường (Demucs) & trích MIDI…`
-    : `Đang tải "${f.name}" & trích MIDI…`;
+    ? `Đang gửi "${f.name}" để tách 2 đường (Demucs) & trích MIDI (${melExt})…`
+    : `Đang tải "${f.name}" & trích MIDI (${melExt})…`;
   try {
     const r = await fetch('/api/upload', { method: 'POST', body: fd });
     const d = await safeJson(r);
@@ -1027,7 +1122,7 @@ async function uploadRefAudio() {
             drums: pd.drum_midi || null,
           };
           const tag = pd.separated ? '🎤 Đã tách 2 đường' : '🎵 File gốc';
-          let info = `✅ ${tag} (${elapsed}s)`;
+          let info = `✅ ${tag} (${pd.melody_extractor || melExt}, ${elapsed}s)`;
           if (pd.duration) {
             info += ` • ~${pd.duration}s`;
             document.getElementById('durationInput').value = Math.min(300, pd.duration);
