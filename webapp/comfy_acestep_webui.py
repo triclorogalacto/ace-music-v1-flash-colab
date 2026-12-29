@@ -114,35 +114,59 @@ def detect_audio_metadata(file_bytes: bytes, suffix: str) -> dict[str, Any]:
     return meta
 
 
-def separate_no_vocals(file_bytes: bytes, safe_name: str) -> tuple[bytes, str]:
-    """Separate audio with Demucs (two-stems=vocals) on CPU to avoid T4 VRAM conflicts.
+def _free_comfy_vram() -> None:
+    """Ask ComfyUI to release GPU memory before running Demucs on CUDA."""
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            client.post(f"{COMFY_URL}/free", json={"unload_models": True, "free_memory": True})
+    except Exception:
+        pass
 
-    Returns (no_vocals_wav_bytes, output_filename).
+
+def separate_no_vocals(file_bytes: bytes, safe_name: str, status_cb=None) -> tuple[bytes, str]:
+    """Separate audio with Demucs (two-stems=vocals).
+
+    Unloads ComfyUI models first via /free and runs on CUDA for fast separation
+    (~10-20s on T4 vs 5-15 min on Colab CPU). Falls back to CPU if CUDA fails.
     """
     tmp_root = Path(tempfile.mkdtemp(prefix="demucs_webui_"))
     try:
         src_path = tmp_root / safe_name
         src_path.write_bytes(file_bytes)
         out_dir = tmp_root / "out"
-        cmd = [
-            sys.executable,
-            "-m",
-            "demucs.separate",
-            "-n",
-            "htdemucs",
-            "--two-stems=vocals",
-            "--device",
-            "cpu",
-            "-o",
-            str(out_dir),
-            str(src_path),
-        ]
-        subprocess.run(cmd, check=True)
-        candidates = list((out_dir / "htdemucs").rglob("no_vocals.wav"))
-        if not candidates:
-            raise RuntimeError("Demucs không tạo được file no_vocals.wav.")
-        stem_safe = Path(safe_name).stem.replace(" ", "_")[:60]
-        return candidates[0].read_bytes(), f"novocals_{stem_safe}.wav"
+
+        _free_comfy_vram()
+
+        last_err: Exception | None = None
+        for device in ("cuda", "cpu"):
+            if status_cb is not None:
+                label = "GPU (CUDA)" if device == "cuda" else "CPU (dự phòng)"
+                status_cb(f"Đang tách bỏ giọng gốc bằng Demucs ({label})…")
+            shutil.rmtree(out_dir, ignore_errors=True)
+            cmd = [
+                sys.executable,
+                "-m",
+                "demucs.separate",
+                "-n",
+                "htdemucs",
+                "--two-stems=vocals",
+                "--device",
+                device,
+                "-o",
+                str(out_dir),
+                str(src_path),
+            ]
+            try:
+                subprocess.run(cmd, check=True)
+                candidates = list((out_dir / "htdemucs").rglob("no_vocals.wav"))
+                if not candidates:
+                    raise RuntimeError("Demucs không tạo được file no_vocals.wav.")
+                stem_safe = Path(safe_name).stem.replace(" ", "_")[:60]
+                return candidates[0].read_bytes(), f"novocals_{stem_safe}.wav"
+            except Exception as exc:
+                last_err = exc
+                continue
+        raise RuntimeError(f"Demucs thất bại: {last_err}")
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
@@ -310,11 +334,11 @@ def _process_upload_job(
     separated = False
     try:
         if separate_vocals:
-            UPLOAD_JOBS[upload_id] = {
-                "status": "processing",
-                "message": "Đang tách bỏ giọng gốc bằng Demucs (CPU)…",
-            }
-            content, safe_name = separate_no_vocals(content, safe_name)
+            def _update_status(msg: str) -> None:
+                UPLOAD_JOBS[upload_id] = {"status": "processing", "message": msg}
+
+            _update_status("Đang giải phóng VRAM & tách giọng gốc bằng Demucs (GPU)…")
+            content, safe_name = separate_no_vocals(content, safe_name, status_cb=_update_status)
             suffix = ".wav"
             content_type = "audio/wav"
             separated = True
@@ -680,7 +704,7 @@ async def index() -> str:
         <input id="sep-vocals" type="checkbox" checked style="width:auto;margin:0;" />
         Tự tách bỏ giọng gốc (Demucs) trước khi Cover
       </label>
-      <div class="hint">Hết hẳn lỗi lúc lời gốc lúc lời mới · Chạy CPU để tránh tràn VRAM T4 (~30–60s)</div>
+      <div class="hint">Hết hẳn lỗi lúc lời gốc lúc lời mới · Tự giải phóng VRAM & chạy trên GPU (~10–30s trên T4)</div>
 
       <label for="audio-file">Chọn bài hát gốc (.mp3, .wav, .flac, .m4a)</label>
       <input id="audio-file" type="file" />
