@@ -11,15 +11,22 @@ from __future__ import annotations
 
 import os
 import random
+import shutil
+import subprocess
+import sys
 import tempfile
+import threading
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
+
+UPLOAD_JOBS: dict[str, dict[str, Any]] = {}
 
 COMFY_URL = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
 DEFAULT_HEARTMULA_BASE = os.environ.get("HEARTMULA_BASE_PATH", "HeartMuLa")
@@ -255,42 +262,128 @@ async def health() -> dict[str, Any]:
         return {"ok": False, "comfyui": COMFY_URL, "error": str(exc)}
 
 
+def _free_comfy_vram() -> None:
+    """Ask ComfyUI to release GPU memory before running Demucs on CUDA."""
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            client.post(f"{COMFY_URL}/free", json={"unload_models": True, "free_memory": True})
+    except Exception:
+        pass
+
+
+def _upload_bytes_to_comfy(filename: str, data: bytes, content_type: str = "audio/wav") -> str:
+    with httpx.Client(timeout=120.0) as client:
+        resp = client.post(
+            f"{COMFY_URL}/upload/image",
+            files={"image": (filename, data, content_type)},
+            data={"overwrite": "true", "type": "input"},
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"ComfyUI upload lỗi ({resp.status_code}): {resp.text[:300]}")
+        info = resp.json()
+    comfy_name = info.get("name", filename)
+    subfolder = info.get("subfolder", "")
+    return f"{subfolder}/{comfy_name}" if subfolder else comfy_name
+
+
+def _separate_vocals_demucs(input_path: Path, work_dir: Path, job: dict[str, Any]) -> Path:
+    """Separate vocals using Demucs (htdemucs), trying CUDA first then CPU fallback."""
+    out_dir = work_dir / "demucs_out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    last_err = ""
+    for device in ("cuda", "cpu"):
+        if device == "cuda":
+            _free_comfy_vram()
+        job["step"] = f"Đang tách vocal bằng Demucs ({device.upper()})…"
+        cmd = [
+            sys.executable, "-m", "demucs.separate",
+            "--two-stems=vocals",
+            "-n", "htdemucs",
+            "-d", device,
+            "-o", str(out_dir),
+            str(input_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            vocals_files = list(out_dir.rglob("vocals.wav"))
+            if vocals_files:
+                return vocals_files[0]
+            last_err = "Demucs chạy xong nhưng không tìm thấy vocals.wav."
+        else:
+            last_err = (res.stderr or res.stdout or "").strip()[-400:]
+    raise RuntimeError(f"Demucs lỗi: {last_err}")
+
+
+def _process_upload_job(job_id: str, raw: bytes, filename: str, content_type: str, separate_vocals: bool) -> None:
+    job = UPLOAD_JOBS[job_id]
+    suffix = Path(filename).suffix or ".mp3"
+    work_dir = Path(tempfile.mkdtemp(prefix="hm_upload_"))
+    try:
+        src_path = work_dir / f"source{suffix}"
+        src_path.write_bytes(raw)
+        job["step"] = "Đang đo thời lượng file gốc…"
+        duration_sec = detect_duration_seconds(raw, suffix)
+
+        upload_name = filename
+        upload_bytes = raw
+        upload_ctype = content_type or "application/octet-stream"
+        separated = False
+        warning = ""
+
+        if separate_vocals:
+            try:
+                vocals_path = _separate_vocals_demucs(src_path, work_dir, job)
+                upload_name = f"{Path(filename).stem}_vocals.wav"
+                upload_bytes = vocals_path.read_bytes()
+                upload_ctype = "audio/wav"
+                separated = True
+            except Exception as exc:
+                warning = f"Không tách được vocal ({exc}). Đã dùng file gốc."
+
+        job["step"] = "Đang tải audio lên ComfyUI…"
+        comfy_name = _upload_bytes_to_comfy(upload_name, upload_bytes, upload_ctype)
+        job.update({
+            "status": "done",
+            "step": "Hoàn tất",
+            "comfy_name": comfy_name,
+            "filename": upload_name,
+            "duration": duration_sec,
+            "size_bytes": len(upload_bytes),
+            "separated": separated,
+            "warning": warning,
+        })
+    except Exception as exc:
+        job.update({"status": "error", "error": str(exc)})
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 @app.post("/api/upload")
-async def upload_audio(file: UploadFile = File(...)) -> dict[str, Any]:
+async def upload_audio(
+    file: UploadFile = File(...),
+    separate_vocals: bool = Form(default=True),
+) -> dict[str, Any]:
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="File rỗng.")
     filename = Path(file.filename or "reference.mp3").name
-    suffix = Path(filename).suffix or ".mp3"
-    duration_sec = detect_duration_seconds(raw, suffix)
+    job_id = uuid.uuid4().hex[:12]
+    UPLOAD_JOBS[job_id] = {"status": "running", "step": "Đang nhận file…", "filename": filename}
+    t = threading.Thread(
+        target=_process_upload_job,
+        args=(job_id, raw, filename, file.content_type or "application/octet-stream", bool(separate_vocals)),
+        daemon=True,
+    )
+    t.start()
+    return {"ok": True, "job_id": job_id, "separate_vocals": bool(separate_vocals)}
 
-    try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            resp = await client.post(
-                f"{COMFY_URL}/upload/image",
-                files={"image": (filename, raw, file.content_type or "application/octet-stream")},
-                data={"overwrite": "true", "type": "input"},
-            )
-            if resp.status_code >= 400:
-                raise HTTPException(status_code=502, detail=f"ComfyUI upload lỗi ({resp.status_code}): {resp.text[:300]}")
-            data = resp.json()
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Không kết nối được ComfyUI: {exc}")
 
-    comfy_name = data.get("name", filename)
-    subfolder = data.get("subfolder", "")
-    if subfolder:
-        comfy_name = f"{subfolder}/{comfy_name}"
-
-    return {
-        "ok": True,
-        "comfy_name": comfy_name,
-        "filename": filename,
-        "duration": duration_sec,
-        "size_bytes": len(raw),
-    }
+@app.get("/api/upload/{job_id}")
+async def upload_status(job_id: str) -> dict[str, Any]:
+    job = UPLOAD_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ upload.")
+    return job
 
 
 @app.post("/api/generate")
@@ -555,7 +648,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="upload-box">
       <label for="audioFile">Chọn file âm thanh gốc (.mp3, .wav, .flac, .m4a)</label>
       <input id="audioFile" type="file" />
-      <button id="uploadBtn" class="btn-sec" type="button" onclick="uploadRefAudio()">⬆️ Tải file lên ComfyUI</button>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-weight:500;color:var(--text);">
+        <input id="separateVocals" type="checkbox" checked style="width:18px;height:18px;" />
+        Tự tách vocal (Demucs GPU) trước khi trích melody
+      </label>
+      <button id="uploadBtn" class="btn-sec" type="button" onclick="uploadRefAudio()">⬆️ Tải lên & xử lý audio</button>
       <div id="uploadStatus" class="hint">Chưa chọn file gốc.</div>
     </div>
     <div class="row">
@@ -721,26 +818,53 @@ async function uploadRefAudio() {
   const inp = document.getElementById('audioFile');
   const st = document.getElementById('uploadStatus');
   const btn = document.getElementById('uploadBtn');
+  const sep = document.getElementById('separateVocals').checked;
   if (!inp.files || !inp.files.length) { st.textContent = 'Hãy chọn một file âm thanh trước.'; return; }
   const f = inp.files[0];
   const fd = new FormData();
   fd.append('file', f);
+  fd.append('separate_vocals', sep ? 'true' : 'false');
   btn.disabled = true;
-  st.textContent = `Đang tải "${f.name}" lên ComfyUI…`;
+  st.textContent = sep
+    ? `Đang gửi "${f.name}" để tách vocal bằng Demucs…`
+    : `Đang tải "${f.name}" lên ComfyUI…`;
   try {
     const r = await fetch('/api/upload', { method: 'POST', body: fd });
     const d = await safeJson(r);
     if (!r.ok || !d.ok) throw new Error(d.detail || d.error || 'Upload thất bại');
-    uploadedComfyName = d.comfy_name;
-    let info = `✅ Đã tải: ${d.comfy_name} (${(d.size_bytes / 1048576).toFixed(1)} MB)`;
-    if (d.duration) {
-      info += ` • ~${d.duration}s`;
-      document.getElementById('durationInput').value = Math.min(300, d.duration);
-    }
-    st.textContent = info;
+
+    const jobId = d.job_id;
+    const started = Date.now();
+    const timer = setInterval(async () => {
+      const elapsed = Math.floor((Date.now() - started) / 1000);
+      try {
+        const pr = await fetch(`/api/upload/${encodeURIComponent(jobId)}`);
+        const pd = await safeJson(pr);
+        if (pd.status === 'done') {
+          clearInterval(timer);
+          btn.disabled = false;
+          uploadedComfyName = pd.comfy_name;
+          const tag = pd.separated ? '🎤 Đã tách vocal' : '🎵 File gốc';
+          let info = `✅ ${tag}: ${pd.comfy_name} (${(pd.size_bytes / 1048576).toFixed(1)} MB)`;
+          if (pd.duration) {
+            info += ` • ~${pd.duration}s`;
+            document.getElementById('durationInput').value = Math.min(300, pd.duration);
+          }
+          if (pd.warning) info += ` • ⚠️ ${pd.warning}`;
+          st.textContent = info;
+        } else if (pd.status === 'error') {
+          clearInterval(timer);
+          btn.disabled = false;
+          st.textContent = '❌ ' + (pd.error || 'Lỗi xử lý audio');
+        } else {
+          st.textContent = `⏳ ${pd.step || 'Đang xử lý…'} (${elapsed}s)`;
+        }
+      } catch (err) {
+        st.textContent = `⏳ Đang kiểm tra tiến độ… (${elapsed}s)`;
+      }
+    }, 2000);
   } catch (e) {
     st.textContent = '❌ ' + e.message;
-  } finally {
     btn.disabled = false;
   }
 }
