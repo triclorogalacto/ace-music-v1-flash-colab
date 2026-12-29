@@ -113,15 +113,32 @@ def build_acestep_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
     gen_codes = False if is_cover else req.generate_audio_codes
     denoise = req.denoise if is_cover else 1.0
     prefix = "audio/ACE_Step1.5_cover" if is_cover else "audio/ACE_Step1.5_webui"
-    save_inputs: dict[str, Any] = {
-        "audio": ["18", 0],
-        "filename_prefix": prefix,
-        "format": req.audio_format if req.audio_format in ("mp3", "flac", "opus") else "mp3",
-    }
-    if save_inputs["format"] == "mp3":
-        save_inputs["format.quality"] = "V0"
-    elif save_inputs["format"] == "opus":
-        save_inputs["format.quality"] = "128k"
+    if req.audio_format == "flac":
+        save_node: dict[str, Any] = {
+            "class_type": "SaveAudio",
+            "inputs": {
+                "audio": ["18", 0],
+                "filename_prefix": prefix,
+            },
+        }
+    elif req.audio_format == "opus":
+        save_node = {
+            "class_type": "SaveAudioOpus",
+            "inputs": {
+                "audio": ["18", 0],
+                "filename_prefix": prefix,
+                "quality": "128k",
+            },
+        }
+    else:
+        save_node = {
+            "class_type": "SaveAudioMP3",
+            "inputs": {
+                "audio": ["18", 0],
+                "filename_prefix": prefix,
+                "quality": "V0",
+            },
+        }
 
     workflow: dict[str, Any] = {
         "104": {
@@ -201,10 +218,7 @@ def build_acestep_workflow(req: GenerateRequest, seed: int) -> dict[str, Any]:
                 "vae": ["106", 0],
             },
         },
-        "111": {
-            "class_type": "SaveAudioAdvanced",
-            "inputs": save_inputs,
-        },
+        "111": save_node,
     }
 
     if is_cover:
