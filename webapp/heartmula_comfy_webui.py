@@ -377,22 +377,23 @@ def _extract_symbolic_midis(
             lazy_load=True,
         )
 
-        # 1) Lấy melody (ưu tiên từ vocals.wav khi bật Demucs)
-        job["step"] = "Đang trích melody từ vocal…"
-        mel_inputs: dict[str, Any] = {"ref_audio": str(melody_audio)}
-        if bpm > 0:
-            mel_inputs["bpm"] = float(bpm)
-        cond_mel = pipe._symbolic_condition(mel_inputs)
-
-        # 2) Lấy chords + drums + BPM từ nhạc nền (nếu khác file melody)
+        # 1) Trích chords + drums + BPM từ nhạc nền TRƯỚC (khi auto BPM=0, đo trên nhạc nền có trống/nhịp
+        #    chuẩn hơn rất nhiều so với đo trên vocals.wav không có trống).
         if accomp_audio.resolve() != melody_audio.resolve():
-            job["step"] = "Đang trích hợp âm & drums từ nhạc nền…"
+            job["step"] = "Đang đo BPM & trích hợp âm / drums từ nhạc nền…"
             acc_inputs: dict[str, Any] = {"ref_audio": str(accomp_audio)}
             if bpm > 0:
                 acc_inputs["bpm"] = float(bpm)
-            elif getattr(cond_mel, "bpm", None):
-                acc_inputs["bpm"] = float(cond_mel.bpm)
             cond_acc = pipe._symbolic_condition(acc_inputs)
+
+            job["step"] = "Đang trích melody từ vocal…"
+            mel_inputs: dict[str, Any] = {"ref_audio": str(melody_audio)}
+            if bpm > 0:
+                mel_inputs["bpm"] = float(bpm)
+            elif getattr(cond_acc, "bpm", None):
+                mel_inputs["bpm"] = float(cond_acc.bpm)
+            cond_mel = pipe._symbolic_condition(mel_inputs)
+
             combined = SymbolicCondition(
                 melody=cond_mel.melody,
                 chords=cond_acc.chords,
@@ -400,7 +401,11 @@ def _extract_symbolic_midis(
                 bpm=cond_acc.bpm if cond_acc.bpm is not None else cond_mel.bpm,
             )
         else:
-            combined = cond_mel
+            job["step"] = "Đang đo BPM & trích melody / hợp âm / drums…"
+            mel_inputs = {"ref_audio": str(melody_audio)}
+            if bpm > 0:
+                mel_inputs["bpm"] = float(bpm)
+            combined = pipe._symbolic_condition(mel_inputs)
 
         midi_dir.mkdir(parents=True, exist_ok=True)
         paths = combined.save_midi(midi_dir)
