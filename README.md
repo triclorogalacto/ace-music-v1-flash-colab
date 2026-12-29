@@ -8,7 +8,7 @@ Repository này tập trung duy nhất vào **HeartMuLa (T2M)** và **MuLaCover 
 
 | Notebook | Mục đích | Cách hoạt động |
 | --- | --- | --- |
-| [**HeartMuLa_ComfyUI_Kaggle.ipynb**](./HeartMuLa_ComfyUI_Kaggle.ipynb) [![Open In Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/triclorogalacto/ace-music-v1-flash-colab/blob/main/HeartMuLa_ComfyUI_Kaggle.ipynb) | **T2M + Cover** trên **ComfyUI** (`--lowvram`) + **FastAPI Mobile UI** | **T2M:** `BobRandomNumber/ComfyUI-HeartMuLa` (`HeartMuLa-oss-3B`)<br>**Cover:** `T8mars/Comfyui-Mulacover-T8` (`HeartMuLa/MuLaCover` + `YourMT3` + `ChordNet`)<br>Dùng chung `HeartCodec-oss-20260123` qua symlink trong `/tmp`, xuất nhạc vào `/kaggle/working/outputs`, mở qua Cloudflare Tunnel |
+| [**HeartMuLa_ComfyUI_Kaggle.ipynb**](./HeartMuLa_ComfyUI_Kaggle.ipynb) [![Open In Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/triclorogalacto/ace-music-v1-flash-colab/blob/main/HeartMuLa_ComfyUI_Kaggle.ipynb) | **T2M + Cover** trên **ComfyUI** (`--lowvram`) + **FastAPI Mobile UI** | **T2M:** `BobRandomNumber/ComfyUI-HeartMuLa` (`HeartMuLa-oss-3B`)<br>**Cover:** `T8mars/Comfyui-Mulacover-T8` (`HeartMuLa/MuLaCover` + `YourMT3` + `ChordNet`)<br>Dùng chung `HeartCodec-oss-20260123` qua symlink trong `/tmp`, xuất nhạc vào `/kaggle/working/outputs`, mở qua Pinggy Tunnel |
 
 ## Tối ưu cho Kaggle
 
