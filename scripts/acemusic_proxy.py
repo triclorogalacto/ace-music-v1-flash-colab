@@ -43,84 +43,109 @@ HOP_BY_HOP = {
 }
 
 INJECTED_HTML = r"""
-<!-- ACE-Music Song Title Overlay (single, batch & concurrent) -->
+<!-- ACE-Music Song Title Field (native inline placement, single/batch/concurrent) -->
 <style>
-  #am-title-bar {
-    position: fixed;
-    top: 8px;
-    left: 50%;
-    transform: translateX(-50%);
-    z-index: 2147483000;
+  #am-title-field {
+    margin: 0 0 12px 0;
+  }
+  #am-title-field .field-head {
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: 5px 8px;
-    border-radius: 999px;
-    background: rgba(20, 22, 32, 0.90);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
-    max-width: calc(100vw - 16px);
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+    justify-content: space-between;
+    margin-bottom: 6px;
   }
-  #am-title-bar input {
-    width: min(210px, 52vw);
-    border: none;
-    outline: none;
-    background: rgba(255, 255, 255, 0.08);
-    color: #f5f7ff;
-    padding: 5px 10px;
-    border-radius: 999px;
+  #am-title-field label {
     font-size: 13px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.72);
   }
-  #am-title-bar input::placeholder { color: rgba(220, 225, 245, 0.6); }
-  #am-title-bar button {
+  #am-title-input {
+    width: 100%;
+    box-sizing: border-box;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(0, 0, 0, 0.55);
+    color: #f5f7ff;
+    padding: 9px 12px;
+    font-size: 14px;
+    line-height: 1.4;
+    outline: none;
+    transition: border-color 0.15s ease;
+    font-family: inherit;
+  }
+  #am-title-input::placeholder { color: rgba(255, 255, 255, 0.38); }
+  #am-title-input:focus { border-color: rgba(255, 255, 255, 0.35); }
+  #am-title-clear {
     border: none;
-    background: rgba(255, 255, 255, 0.12);
-    color: #e2e8f0;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.55);
     font-size: 12px;
-    padding: 5px 8px;
-    border-radius: 999px;
+    padding: 2px 6px;
+    border-radius: 6px;
     cursor: pointer;
-    white-space: nowrap;
   }
-  #am-title-bar .am-badge {
-    font-size: 11px;
-    color: #93c5fd;
-    white-space: nowrap;
-    padding-right: 2px;
-  }
+  #am-title-clear:hover { color: #fff; background: rgba(255, 255, 255, 0.08); }
 </style>
-<div id="am-title-bar" title="Tự động đặt tên cho bài hát khi bấm Tạo (hỗ trợ cả tạo nhiều bài đồng thời)">
-  <span class="am-badge">🎵</span>
-  <input id="am-title-input" type="text" maxlength="120" placeholder="Đặt tên bài hát (tùy chọn)..." />
-  <button id="am-title-clear" type="button" title="Xóa tên & reset số thứ tự">↺</button>
-</div>
 <script>
 (() => {
   const KEY = 'am_custom_song_title';
-  const input = document.getElementById('am-title-input');
-  const clearBtn = document.getElementById('am-title-clear');
-  try {
-    const saved = localStorage.getItem(KEY);
-    if (saved) input.value = saved;
-  } catch (_) {}
-  input.addEventListener('input', () => {
-    try { localStorage.setItem(KEY, input.value); } catch (_) {}
-  });
-  clearBtn.addEventListener('click', () => {
-    input.value = '';
-    try { localStorage.removeItem(KEY); } catch (_) {}
-    fetch('/__proxy/reset_counter', { method: 'POST' }).catch(() => {});
-  });
+  let input = null;
+
+  function mountTitleField() {
+    if (document.getElementById('am-title-field')) return true;
+    const form = document.getElementById('form');
+    const anchor =
+      document.querySelector('#form [data-field="caption"]') ||
+      document.getElementById('simple') ||
+      (form && form.firstElementChild);
+    if (!form || !anchor) return false;
+
+    const wrap = document.createElement('div');
+    wrap.id = 'am-title-field';
+    wrap.className = 'field';
+    wrap.innerHTML =
+      '<div class="field-head">' +
+        '<label for="am-title-input">Tên bài hát</label>' +
+        '<button id="am-title-clear" type="button" title="Xóa tên & reset số thứ tự">↺ Đặt lại</button>' +
+      '</div>' +
+      '<input id="am-title-input" type="text" dir="auto" maxlength="120" ' +
+        'placeholder="Tùy chọn (tự đánh số nếu tạo nhiều bài đồng thời)..." />';
+
+    anchor.parentNode.insertBefore(wrap, anchor);
+    input = document.getElementById('am-title-input');
+    const clearBtn = document.getElementById('am-title-clear');
+
+    try {
+      const saved = localStorage.getItem(KEY);
+      if (saved) input.value = saved;
+    } catch (_) {}
+
+    input.addEventListener('input', () => {
+      try { localStorage.setItem(KEY, input.value); } catch (_) {}
+    });
+    clearBtn.addEventListener('click', () => {
+      input.value = '';
+      try { localStorage.removeItem(KEY); } catch (_) {}
+      fetch('/__proxy/reset_counter', { method: 'POST' }).catch(() => {});
+    });
+    return true;
+  }
+
+  if (!mountTitleField()) {
+    document.addEventListener('DOMContentLoaded', mountTitleField);
+    const mo = new MutationObserver(() => {
+      if (mountTitleField()) mo.disconnect();
+    });
+    mo.observe(document.documentElement, { childList: true, subtree: true });
+  }
 
   const origFetch = window.fetch.bind(window);
   window.fetch = async (resource, init = {}) => {
     try {
       const url = typeof resource === 'string' ? resource : (resource && resource.url) || '';
       const method = (init && init.method) || (resource && resource.method) || 'GET';
-      const title = (input.value || '').trim();
+      const el = input || document.getElementById('am-title-input');
+      const title = (el && el.value || '').trim();
       if (title && method.toUpperCase() === 'POST' && /\/api\/sessions(?:\?|$)/.test(url)) {
         const headers = new Headers((init && init.headers) || (resource && resource.headers) || undefined);
         headers.set('X-AceMusic-Title', encodeURIComponent(title));
@@ -219,7 +244,7 @@ async def proxy_all(request: Request, full_path: str) -> Response:
         ctype = upstream_resp.headers.get("content-type", "text/html; charset=utf-8")
         if "text/html" in ctype.lower():
             html = upstream_resp.text
-            if "am-title-bar" not in html:
+            if "am-title-field" not in html:
                 if "</body>" in html:
                     html = html.replace("</body>", INJECTED_HTML + "\n</body>", 1)
                 else:
