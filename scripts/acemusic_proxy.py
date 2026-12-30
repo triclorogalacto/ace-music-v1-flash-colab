@@ -288,6 +288,10 @@ async def proxy_all(request: Request, full_path: str) -> Response:
                     if isinstance(data, dict):
                         if data.get("id"):
                             ids.append(str(data["id"]))
+                        for item in data.get("batch") or [] if isinstance(data.get("batch"), list) else []:
+                            sid = str(item["id"]) if isinstance(item, dict) and item.get("id") else str(item)
+                            if sid and sid not in ids:
+                                ids.append(sid)
                         for item in data.get("ids") or []:
                             sid = str(item)
                             if sid not in ids:
@@ -297,7 +301,7 @@ async def proxy_all(request: Request, full_path: str) -> Response:
                                 sid = str(item["id"])
                                 if sid not in ids:
                                     ids.append(sid)
-                        batch_tag = data.get("batch")
+                        batch_tag = data.get("batch") if not isinstance(data.get("batch"), list) else None
                     else:
                         batch_tag = None
 
@@ -305,7 +309,7 @@ async def proxy_all(request: Request, full_path: str) -> Response:
                         title_to_use = await _next_title(req_title, batch_size=max(batch_size, len(ids)))
                         await _rename_session(client, sid, title_to_use)
 
-                    if batch_size > len(ids):
+                    if batch_tag is not None and batch_size > len(ids):
                         asyncio.create_task(_rename_batch_later(req_title, ids, batch_size, batch_tag))
                 except Exception:
                     pass
