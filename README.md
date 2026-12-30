@@ -1,29 +1,36 @@
-# ACE-Music V1 Flash (Official) — Kaggle
+# ACE-Music V1 Flash (Official) — Kaggle & Google Colab
 
 [![Open In Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/triclorogalacto/ace-music-v1-flash-colab/blob/main/ACE_Music_V1_Flash_Official_Kaggle.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/ACE_Music_V1_Flash_Official_Colab.ipynb)
 [![Upstream GitHub](https://img.shields.io/badge/GitHub-ACE--Music%2FACE--Music--V1--Flash-181717?logo=github)](https://github.com/ACE-Music/ACE-Music-V1-Flash)
 
-Repository này chạy **bản chính thức** [`ACE-Music/ACE-Music-V1-Flash`](https://github.com/ACE-Music/ACE-Music-V1-Flash) trên **Kaggle (`GPU T4 x2` / `GPU P100`)**, mở trực tiếp **giao diện web chính thức** (`http://127.0.0.1:23765`) qua **Pinggy Tunnel** cho iPhone Safari (không dùng Google Drive).
+Repository này chạy **bản chính thức** [`ACE-Music/ACE-Music-V1-Flash`](https://github.com/ACE-Music/ACE-Music-V1-Flash) trên **Kaggle** và **Google Colab** (không dùng Google Drive), mở giao diện web chính thức qua **Pinggy Tunnel** cho iPhone Safari.
 
-## Notebook
+## Notebooks
 
-| Notebook | Mục đích | Cách hoạt động |
+| Notebook | Môi trường | Tối ưu nổi bật |
 | --- | --- | --- |
-| [**ACE_Music_V1_Flash_Official_Kaggle.ipynb**](./ACE_Music_V1_Flash_Official_Kaggle.ipynb) [![Open In Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/triclorogalacto/ace-music-v1-flash-colab/blob/main/ACE_Music_V1_Flash_Official_Kaggle.ipynb) | **ACE-Music V1 Flash chính thức** (T2M, ABC Score, Cover, Plan · JSON, Stems) | Cài qua `install.sh` chính thức vào `/tmp`, tải model vào `/tmp/acemusic_models` (`int8` mặc định cho T4/P100), chạy `acemusic service start --model flash --port 23765`, xuất nhạc vào `/kaggle/working/outputs`, mở qua **Pinggy Tunnel** |
+| [**ACE_Music_V1_Flash_Official_Kaggle.ipynb**](./ACE_Music_V1_Flash_Official_Kaggle.ipynb) [![Open In Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/triclorogalacto/ace-music-v1-flash-colab/blob/main/ACE_Music_V1_Flash_Official_Kaggle.ipynb) | **Kaggle (`GPU T4 x2` / `P100`)** | Tự chia **2 GPU**: `vLLM LM` trên `cuda:0` + `DiT` & `Audio Decoder` cùng nằm trên `cuda:1` (`--audio-device cuda:1`, tắt `take_turns`); lưu cache/model ở `/tmp`, xuất nhạc vào `/kaggle/working/outputs` |
+| [**ACE_Music_V1_Flash_Official_Colab.ipynb**](./ACE_Music_V1_Flash_Official_Colab.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/ACE_Music_V1_Flash_Official_Colab.ipynb) | **Google Colab (`T4` / `L4` / `A100`)** | Tự chỉnh theo VRAM: **T4 (15 GB)** → `int8`, `LOW_VRAM=1`, `SheetSage2` trên **CPU**; **L4/A100 (24 GB+)** → `bf16`, `LOW_VRAM=0`, `SheetSage2` trên **GPU**. Có form `# @param` chọn nhanh |
 
-## Tối ưu cho Kaggle
+## Tính năng chung
 
-- Toàn bộ binary (`ACEMUSIC_INSTALL_DIR`), runtime Python (`ACEMUSIC_RUNTIME_DIR`), cache `uv`/`hf`, và model đều nằm trong `/tmp` để tránh đầy giới hạn 20 GB của `/kaggle/working`.
-- Chỉ các bài nhạc đã xuất nằm trong `/kaggle/working/outputs`.
-- Dùng **Pinggy Tunnel** (SSH) thay cho `cloudflared` để tránh lỗi DNS trên 4G iPhone.
-
-> **Trước khi chạy:** bật **Internet: On** và chọn **Accelerator: GPU T4 x2** (hoặc **GPU P100**) trong **Settings** của Kaggle.
+- **Bỏ qua warm-up (`ACEMUSIC_SKIP_WARMUP=1`)** để không treo khi khởi động.
+- **Giữ `vLLM` tắt `enforce_eager` (`CUDA graphs`)** để tăng tốc sinh token.
+- **Proxy [`scripts/acemusic_proxy.py`](./scripts/acemusic_proxy.py):**
+  - Chèn ô **`Tên bài hát`** ngay phía trên **`Description`** (tự đánh số `Tên (1)`, `Tên (2)`… cho `batch` / tạo đồng thời).
+  - Sửa triệt để lỗi `{"error":"Host not allowed"}` khi mở qua tunnel.
+- **Pinggy Tunnel (SSH):** ổn định trên 4G iPhone Safari (tránh lỗi DNS `trycloudflare.com`).
+- **Tùy chọn `SheetSage2`** (`acemusic setup --sheetsage2`) cho tính năng Cover/Remix.
 
 ## Cấu trúc repository
 
 ```text
 .
-├── ACE_Music_V1_Flash_Official_Kaggle.ipynb   # Notebook cài & chạy ACE-Music V1 Flash bản chính thức (Kaggle)
+├── ACE_Music_V1_Flash_Official_Kaggle.ipynb   # Notebook tối ưu Kaggle (GPU T4 x2 / P100)
+├── ACE_Music_V1_Flash_Official_Colab.ipynb    # Notebook tối ưu Google Colab (T4 / L4 / A100)
+├── scripts/
+│   └── acemusic_proxy.py                      # Reverse proxy thêm ô Tên bài hát + sửa Host header
 ├── README.md
 ├── LICENSE
 └── .gitignore
@@ -33,3 +40,4 @@ Repository này chạy **bản chính thức** [`ACE-Music/ACE-Music-V1-Flash`](
 
 - **Mã nguồn repository này & code upstream:** [Apache License 2.0](./LICENSE).
 - **Model weights:** xem điều khoản trên trang chính thức [ACE-Music/ACE-Music-V1-Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash).
+- **`SheetSage2` (tùy chọn cho Cover/Remix):** `CC BY-NC 4.0` (phi thương mại).
