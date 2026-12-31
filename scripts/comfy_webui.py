@@ -17,6 +17,8 @@ from __future__ import annotations
 import os
 import random
 import re
+import subprocess
+import tempfile
 import time
 import urllib.parse
 import uuid
@@ -338,6 +340,60 @@ async def generate_t2m(
     return res
 
 
+def _probe_audio_seconds(raw: bytes, ext: str) -> float | None:
+    """Measure exact audio duration in seconds via ffprobe / PyAV / torchaudio (matches official acemusic --cover)."""
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=ext or ".mp3", delete=False) as fp:
+            fp.write(raw)
+            tmp_path = fp.name
+        try:
+            res = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=nw=1:nk=1",
+                    tmp_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                sec = float(res.stdout.strip())
+                if sec > 0:
+                    return round(sec, 2)
+        except Exception:
+            pass
+        try:
+            import av  # ComfyUI bundles PyAV for LoadAudio
+
+            with av.open(tmp_path) as container:
+                if container.duration:
+                    return round(float(container.duration) / 1_000_000.0, 2)
+        except Exception:
+            pass
+        try:
+            import torchaudio
+
+            info = torchaudio.info(tmp_path)
+            if info.sample_rate > 0 and info.num_frames > 0:
+                return round(info.num_frames / info.sample_rate, 2)
+        except Exception:
+            pass
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return None
+
+
 @app.post("/api/generate/cover")
 async def generate_cover(
     audio_file: UploadFile = File(...),
@@ -359,6 +415,12 @@ async def generate_cover(
         raise HTTPException(status_code=400, detail="File âm thanh trống.")
 
     ext = os.path.splitext(audio_file.filename or "ref.mp3")[1] or ".mp3"
+    # Official ACE-Music Cover behavior (songs.rs:153-162 / docs/COVER.md):
+    # When duration is not specified, a cover uses the exact length of the original recording.
+    probed_dur = _probe_audio_seconds(raw, ext) if is_auto else None
+    if is_auto and probed_dur is not None:
+        max_dur = max(5.0, min(599.96, probed_dur))
+
     upload_name = f"ref_{int(time.time())}_{uuid.uuid4().hex[:6]}{ext}"
 
     async with httpx.AsyncClient(timeout=120.0) as client:
@@ -391,7 +453,7 @@ async def generate_cover(
         out_format=out_format if out_format in ("flac", "mp3", "opus") else "flac",
     )
     res = await _submit_prompt(graph, mode="cover", title=display_title, seed=seed)
-    res["duration"] = "auto" if is_auto else max_dur
+    res["duration"] = max_dur if (not is_auto or probed_dur is not None) else "auto"
     return res
 
 
@@ -651,8 +713,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <textarea name="lyrics" class="lyrics" placeholder="[Verse 1]&#10;...&#10;&#10;[Chorus]&#10;..."></textarea>
       <div class="row">
         <div>
-          <label>Thời lượng (giây, trống = tự động)</label>
-          <input type="number" name="duration" value="" min="0" max="600" placeholder="Tự động">
+          <label>Thời lượng (giây, trống = theo bài gốc)</label>
+          <input type="number" name="duration" value="" min="0" max="600" step="0.01" placeholder="Theo bài gốc">
         </div>
         <div>
           <label>SheetSage2 mode</label>
@@ -768,7 +830,8 @@ document.getElementById('form-cover').addEventListener('submit', async (e) => {
     const r = await fetch('/api/generate/cover', { method: 'POST', body: fd });
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || 'Lỗi gửi tác vụ');
-    showMsg('msg-cover', `Đã xếp hàng Cover: ${d.title} (seed ${d.seed})`, 'ok');
+    const durText = (d.duration && d.duration !== 'auto') ? `${d.duration}s · ` : '';
+    showMsg('msg-cover', `Đã xếp hàng Cover: ${d.title} (${durText}seed ${d.seed})`, 'ok');
     pollJobs();
   } catch (err) {
     showMsg('msg-cover', err.message, 'err');
