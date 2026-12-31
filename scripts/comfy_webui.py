@@ -651,12 +651,30 @@ async def transform_abc(
     return {"ok": True, "abc": score, "faster": faster, "summary": _abc_summary(score)}
 
 
+def _resolve_cover_duration(
+    source_upload: dict[str, Any] | None,
+    eff_abc: str,
+    max_dur: float,
+    is_auto: bool,
+) -> tuple[float, bool]:
+    """Use exact source audio duration for Cover when user left duration blank, scaling if ABC BPM was retimed."""
+    if not (is_auto and source_upload and source_upload.get("seconds")):
+        return max_dur, is_auto
+    sec = float(source_upload["seconds"])
+    orig_bpm = _abc_summary(source_upload.get("abc") or "").get("bpm")
+    cur_bpm = _abc_summary(eff_abc).get("bpm")
+    if orig_bpm and cur_bpm and orig_bpm > 0 and cur_bpm > 0 and abs(cur_bpm - orig_bpm) >= 0.5:
+        sec = round(sec * (orig_bpm / cur_bpm), 2)
+    return max(5.0, min(599.96, sec)), False
+
+
 @app.post("/api/plan")
 async def generate_plan_only(
     caption: str = Form(...),
     lyrics: str = Form(""),
     abc: str = Form(""),
     plan: str = Form(""),
+    upload_id: str = Form(""),
     duration: str = Form(""),
     seed: int = Form(-1),
     generate_abc: bool = Form(True),
@@ -664,6 +682,11 @@ async def generate_plan_only(
     if seed < 0:
         seed = random.randint(1, 2**31 - 1)
     max_dur, is_auto = _resolve_duration(duration)
+    eff_abc = (abc or "").strip()
+    source_upload = LIB["uploads"].get(upload_id) if upload_id else None
+    if source_upload and not eff_abc:
+        eff_abc = (source_upload.get("abc") or "").strip()
+    max_dur, is_auto = _resolve_cover_duration(source_upload, eff_abc, max_dur, is_auto)
     models = await _detect_models()
     if not models["bridge_ready"]:
         raise HTTPException(status_code=503, detail="Thiếu ace_studio_bridge trong ComfyUI.")
@@ -673,7 +696,7 @@ async def generate_plan_only(
         ace_ckpt=str(models["ace_ckpt"]),
         caption=caption,
         lyrics=lyrics,
-        abc=abc,
+        abc=eff_abc,
         plan=plan,
         duration=max_dur,
         auto_duration=is_auto,
@@ -739,9 +762,7 @@ async def create_songs(
                     status_code=400,
                     detail="Bài gốc chưa được chép nhạc ABC. Hãy bấm 'Chép nhạc (SheetSage2)' ở Thư viện gốc trước.",
                 )
-        if is_auto and source_upload.get("seconds"):
-            max_dur = max(5.0, min(599.96, float(source_upload["seconds"])))
-            is_auto = False
+        max_dur, is_auto = _resolve_cover_duration(source_upload, eff_abc, max_dur, is_auto)
 
     n_batch = max(1, min(4, int(batch)))
     base_seed = random.randint(1, 2**31 - 1) if seed < 0 else int(seed)
@@ -1359,7 +1380,11 @@ function renderUploadSelector() {
 
 document.getElementById('c-upload').addEventListener('change', (e) => {
   const u = STATE.uploads.find(x => x.id === e.target.value);
-  if (!u) return;
+  document.getElementById('c-plan').value = '';
+  if (!u) {
+    document.getElementById('c-dur').placeholder = 'Tự động / theo bài gốc';
+    return;
+  }
   if (u.abc) {
     document.getElementById('c-abc').value = u.abc;
     renderAbcPills(u.abc_summary);
@@ -1484,7 +1509,8 @@ function renderSongsList() {
         <div class="actions" style="margin-top:4px"><a class="dl" href="${url}" download="${esc(o.filename)}">⬇ Tải ${esc(o.filename)}</a></div>`;
     }).join('');
     const err = s.error ? `<div class="msg show err">${esc(s.error)}</div>` : '';
-    const durInfo = s.duration_seconds ? ` · dài ${s.duration_seconds}s` : '';
+    const planDur = s.meta && s.meta.duration ? `Plan ${s.meta.duration}s → ` : '';
+    const durInfo = s.duration_seconds ? ` · ${planDur}thực tế ${s.duration_seconds}s` : '';
     const retakeTag = s.retake_at != null ? ` @${s.retake_at}s` : '';
     const defCut = s.duration_seconds ? Math.max(10, Math.round(s.duration_seconds * 0.65)) : 180;
     const isOpen = OPEN_DETAILS.has(s.id) ? 'open' : '';
@@ -1570,7 +1596,8 @@ document.getElementById('btnGenPlan').addEventListener('click', async () => {
     fd.set('caption', caption);
     fd.set('lyrics', document.getElementById('c-lyrics').value);
     fd.set('abc', document.getElementById('c-abc').value);
-    fd.set('plan', document.getElementById('c-plan').value);
+    fd.set('plan', '');
+    fd.set('upload_id', document.getElementById('c-upload').value);
     fd.set('duration', document.getElementById('c-dur').value);
     fd.set('generate_abc', document.getElementById('c-use-abc').checked ? 'true' : 'false');
     const r = await fetch('/api/plan', { method: 'POST', body: fd });
@@ -1603,8 +1630,14 @@ document.getElementById('btnApplyTransform').addEventListener('click', async () 
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || 'Lỗi chuyển đổi ABC');
     document.getElementById('c-abc').value = d.abc;
+    document.getElementById('c-plan').value = '';
+    const durEl = document.getElementById('c-dur');
+    if (d.faster && Math.abs(d.faster - 1.0) > 1e-3 && durEl.value) {
+      const cur = parseFloat(durEl.value);
+      if (cur > 0) durEl.value = (cur / d.faster).toFixed(2);
+    }
     renderAbcPills(d.summary);
-    showMsg('msg-plan', 'Đã cập nhật ABC Score!', 'ok');
+    showMsg('msg-plan', 'Đã cập nhật ABC Score (Plan cũ đã xoá để tự đồng bộ key/BPM mới)!', 'ok');
   } catch (err) {
     showMsg('msg-plan', err.message, 'err');
   }

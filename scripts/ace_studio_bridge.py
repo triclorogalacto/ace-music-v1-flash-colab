@@ -112,7 +112,34 @@ def _parse_plan_yaml(text: str) -> dict[str, Any]:
     return meta
 
 
-def _studio_plan(encoder: amf.AceMusicFlashTextEncoder, tokens: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+def _format_plan_duration(duration: float) -> str:
+    """Format duration for <think> YAML matching training distribution (integer seconds for >=10s)."""
+    if duration >= 10.0:
+        return str(int(round(duration)))
+    return f"{duration:.15g}"
+
+
+def _replace_plan_field(plan: str, key: str, value: str) -> str:
+    """Replace or insert one YAML field in <think>...</think> preserving official PLAN_FIELDS order."""
+    body = plan.removeprefix("<think>").removesuffix("</think>").strip()
+    pattern = re.compile(rf"(?m)^{re.escape(key)}:.*$")
+    if pattern.search(body):
+        body = pattern.sub(f"{key}: {value}", body, count=1)
+    else:
+        lines = body.splitlines() if body else []
+        target_idx = PLAN_FIELDS.index(key) if key in PLAN_FIELDS else len(PLAN_FIELDS)
+        insert_at = len(lines)
+        for i, ln in enumerate(lines):
+            m = re.match(r"^([a-z_]+):", ln)
+            if m and m.group(1) in PLAN_FIELDS and PLAN_FIELDS.index(m.group(1)) > target_idx:
+                insert_at = i
+                break
+        lines.insert(insert_at, f"{key}: {value}")
+        body = "\n".join(lines)
+    return f"<think>\n{body}\n</think>"
+
+
+def _studio_plan(encoder: amf.AceMusicFlashTextEncoder, tokens: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
     plan = (tokens.get("plan") or "").strip()
     chat = tokens["chat"]
     duration = float(tokens["duration"])
@@ -124,17 +151,17 @@ def _studio_plan(encoder: amf.AceMusicFlashTextEncoder, tokens: dict[str, Any]) 
     if abc_src:
         given.update(score_metas(abc_src))
     if not auto_duration and duration > 0:
-        given["duration"] = f"{duration:.15g}"
-    if "language" not in given and VI_CHARS_RE.search(tokens.get("lyrics") or ""):
-        given["language"] = "vi"
+        given["duration"] = _format_plan_duration(duration)
 
     if plan:
-        body = plan.removeprefix("<think>").removesuffix("</think>").strip()
-        if not auto_duration and duration > 0 and not re.search(r"(?m)^duration:", body):
-            body = f"{body}\nduration: {duration:.15g}"
-        plan = f"<think>\n{body}\n</think>"
-        meta = _parse_plan_yaml(plan)
-        return plan, meta
+        plan_text = f"<think>\n{plan.removeprefix('<think>').removesuffix('</think>').strip()}\n</think>"
+        # Always enforce explicit duration and current ABC score_metas in official PLAN_FIELDS order
+        # so a pre-generated or edited Plan never contradicts the reference song length or transposed ABC.
+        for key in ("bpm", "duration", "keyscale", "timesignature"):
+            if key in given:
+                plan_text = _replace_plan_field(plan_text, key, given[key])
+        meta = _parse_plan_yaml(plan_text)
+        return plan_text, meta, "supplied"
 
     meta: dict[str, Any] = {}
     for attempt in range(5):
@@ -145,10 +172,6 @@ def _studio_plan(encoder: amf.AceMusicFlashTextEncoder, tokens: dict[str, Any]) 
             skip_special_tokens=False,
         )
         local_given = dict(given)
-        if "language" not in local_given:
-            ml = re.search(r"(?m)^language:\s*([a-z]{2,3})\s*$", plan)
-            if ml:
-                local_given["language"] = ml.group(1)
         for _ in range(len(local_given) + 2):
             if not plan.endswith("</think>"):
                 break
@@ -167,7 +190,7 @@ def _studio_plan(encoder: amf.AceMusicFlashTextEncoder, tokens: dict[str, Any]) 
         except (ValueError, yaml.YAMLError):
             if attempt == 4:
                 raise
-    return plan, meta
+    return plan, meta, "generated"
 
 
 def _write_json(path_str: str, payload: dict[str, Any]) -> None:
@@ -207,7 +230,7 @@ def _studio_encode_token_weights(self: amf.AceMusicFlashTextEncoder, tokens: dic
         if not (tokens.get("abc") or "").strip() and source_data.get("abc"):
             tokens = dict(tokens, abc=source_data["abc"], use_abc=True)
 
-    plan, meta = _studio_plan(self, tokens)
+    plan, meta, plan_src = _studio_plan(self, tokens)
     prefix = tokens["chat"] + plan
     final_abc = ""
     if tokens.get("use_abc") or (tokens.get("abc") or "").strip():
@@ -222,6 +245,12 @@ def _studio_encode_token_weights(self: amf.AceMusicFlashTextEncoder, tokens: dic
             prefix = prefix.replace("use_abc: true<|im_end|>", "use_abc: false<|im_end|>")
 
     if plan_only:
+        print(
+            f"[ACE-Studio] PlanOnly ({plan_src}) | plan_dur={meta.get('duration')}s | "
+            f"bpm={meta.get('bpm')} key={meta.get('keyscale')} ts={meta.get('timesignature')} | "
+            f"abc_bars={final_abc.count('|')}",
+            flush=True,
+        )
         _write_json(
             save_path,
             {
@@ -235,7 +264,15 @@ def _studio_encode_token_weights(self: amf.AceMusicFlashTextEncoder, tokens: dic
 
     duration = float(tokens["duration"])
     auto_duration = bool(tokens.get("studio_auto_duration", duration >= 600))
-    budget_seconds = 600.0 if auto_duration else max(5.0, min(600.0, duration))
+    plan_dur_val = 0.0
+    try:
+        plan_dur_val = float(meta.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        plan_dur_val = 0.0
+    if auto_duration:
+        budget_seconds = 600.0
+    else:
+        budget_seconds = max(5.0, min(600.0, max(duration, plan_dur_val)))
     max_codes = max(2, math.floor(budget_seconds * amf.FRAMES_PER_SECOND))
 
     if mode == "rerender":
@@ -296,8 +333,9 @@ def _studio_encode_token_weights(self: amf.AceMusicFlashTextEncoder, tokens: dic
     lyric = f"# Languages\n{language}\n\n# Lyric\n{lyrics}<|endoftext|>\n"
 
     print(
-        f"[ACE-Studio] mode={mode} | bpm={meta.get('bpm')} key={meta.get('keyscale')} ts={meter} "
-        f"| lang={language} | actual={actual_seconds:.2f}s ({len(codes)} codes)",
+        f"[ACE-Studio] mode={mode} ({plan_src}) | plan_dur={meta.get('duration')}s target={'auto' if auto_duration else f'{duration:.1f}s'} "
+        f"| bpm={meta.get('bpm')} key={meta.get('keyscale')} ts={meter} | lang={language} "
+        f"| actual={actual_seconds:.2f}s ({len(codes)} codes) | abc_bars={final_abc.count('|')}",
         flush=True,
     )
 
