@@ -282,12 +282,26 @@ async def health():
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
 
 
+def _resolve_duration(raw: str | float | None) -> tuple[float, bool]:
+    """Return (max_duration_seconds, is_auto). 0 or empty lets the model stop naturally (ceiling 600s)."""
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return 600.0, True
+    try:
+        val = float(text)
+    except ValueError:
+        return 600.0, True
+    if val <= 0:
+        return 600.0, True
+    return max(5.0, min(600.0, val)), False
+
+
 @app.post("/api/generate/t2m")
 async def generate_t2m(
     title: str = Form(""),
     caption: str = Form(...),
     lyrics: str = Form(""),
-    duration: float = Form(90.0),
+    duration: str = Form(""),
     seed: int = Form(-1),
     steps: int = Form(15),
     sampler: str = Form("ab3"),
@@ -296,6 +310,7 @@ async def generate_t2m(
 ):
     if seed < 0:
         seed = random.randint(1, 2**31 - 1)
+    max_dur, is_auto = _resolve_duration(duration)
     models = await _detect_models()
     display_title = (title or "").strip() or f"T2M {time.strftime('%H:%M:%S')}"
     graph = _build_t2m_prompt(
@@ -303,14 +318,16 @@ async def generate_t2m(
         title=display_title,
         caption=caption,
         lyrics=lyrics,
-        duration=max(5.0, min(600.0, float(duration))),
+        duration=max_dur,
         seed=seed,
         steps=max(1, min(100, int(steps))),
         sampler=sampler,
         use_abc=bool(use_abc),
         out_format=out_format if out_format in ("mp3", "flac", "opus") else "mp3",
     )
-    return await _submit_prompt(graph, mode="t2m", title=display_title, seed=seed)
+    res = await _submit_prompt(graph, mode="t2m", title=display_title, seed=seed)
+    res["duration"] = "auto" if is_auto else max_dur
+    return res
 
 
 @app.post("/api/generate/cover")
@@ -319,7 +336,7 @@ async def generate_cover(
     title: str = Form(""),
     caption: str = Form(...),
     lyrics: str = Form(""),
-    duration: float = Form(120.0),
+    duration: str = Form(""),
     seed: int = Form(-1),
     steps: int = Form(15),
     sampler: str = Form("ab3"),
@@ -328,6 +345,7 @@ async def generate_cover(
 ):
     if seed < 0:
         seed = random.randint(1, 2**31 - 1)
+    max_dur, is_auto = _resolve_duration(duration)
     raw = await audio_file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="File âm thanh trống.")
@@ -358,13 +376,15 @@ async def generate_cover(
         title=display_title,
         caption=caption,
         lyrics=lyrics,
-        duration=max(5.0, min(600.0, float(duration))),
+        duration=max_dur,
         seed=seed,
         steps=max(4, min(100, int(steps))),
         sampler="euler" if sampler == "euler" else "ab3",
         out_format=out_format if out_format in ("flac", "mp3", "opus") else "flac",
     )
-    return await _submit_prompt(graph, mode="cover", title=display_title, seed=seed)
+    res = await _submit_prompt(graph, mode="cover", title=display_title, seed=seed)
+    res["duration"] = "auto" if is_auto else max_dur
+    return res
 
 
 async def _submit_prompt(graph: dict[str, Any], *, mode: str, title: str, seed: int) -> dict[str, Any]:
@@ -581,8 +601,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <textarea name="lyrics" class="lyrics" placeholder="[Verse 1]&#10;...&#10;&#10;[Chorus]&#10;..."></textarea>
       <div class="row">
         <div>
-          <label>Thời lượng tối đa (giây)</label>
-          <input type="number" name="duration" value="90" min="5" max="600">
+          <label>Thời lượng (giây, trống = tự động)</label>
+          <input type="number" name="duration" value="" min="0" max="600" placeholder="Tự động">
         </div>
         <div>
           <label>Seed (-1 = ngẫu nhiên)</label>
@@ -623,8 +643,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <textarea name="lyrics" class="lyrics" placeholder="[Verse 1]&#10;...&#10;&#10;[Chorus]&#10;..."></textarea>
       <div class="row">
         <div>
-          <label>Thời lượng tối đa (giây)</label>
-          <input type="number" name="duration" value="120" min="5" max="600">
+          <label>Thời lượng (giây, trống = tự động)</label>
+          <input type="number" name="duration" value="" min="0" max="600" placeholder="Tự động">
         </div>
         <div>
           <label>SheetSage2 mode</label>
