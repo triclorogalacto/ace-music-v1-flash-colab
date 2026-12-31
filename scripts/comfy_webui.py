@@ -139,7 +139,11 @@ def _build_t2m_prompt(
                 "audio": ["11", 0],
                 "filename_prefix": prefix,
                 "format": out_format,
-                "quality": "V0" if out_format == "mp3" else "16bit",
+                **(
+                    {"format.quality": "V0"}
+                    if out_format == "mp3"
+                    else ({"format.quality": "128k"} if out_format == "opus" else {})
+                ),
             },
         },
     }
@@ -244,7 +248,11 @@ def _build_cover_prompt(
                 "audio": ["11", 0],
                 "filename_prefix": prefix,
                 "format": out_format,
-                "quality": "V0" if out_format == "mp3" else "16bit",
+                **(
+                    {"format.quality": "V0"}
+                    if out_format == "mp3"
+                    else ({"format.quality": "128k"} if out_format == "opus" else {})
+                ),
             },
         },
     }
