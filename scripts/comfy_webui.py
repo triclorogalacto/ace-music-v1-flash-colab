@@ -3,7 +3,7 @@
 
 Supports official ComfyUI ACE Music V1 Flash workflows:
   - Text-to-Music (ACE Music V1 Flash, optional ABC score generation)
-  - Music Cover (SheetSage2 -> ACE Music V1 Flash -> YuE2)
+  - Music Cover (SheetSage2 -> ACE Music V1 Flash, no YuE2)
 
 Env vars:
   COMFY_URL       (default: http://127.0.0.1:8188)
@@ -66,12 +66,9 @@ async def _detect_models() -> dict[str, str | list[str]]:
         pass
 
     ace_ckpt = next((c for c in ckpts if "ace_music" in c.lower()), "ace_music_v1_flash_int8_convrot.safetensors")
-    yue2_ckpts = [c for c in ckpts if "yue2" in c.lower()]
-    yue2_ckpt = yue2_ckpts[0] if yue2_ckpts else "yue2_3b_int8_convrot.safetensors"
     ss2 = next((e for e in encs if "sheetsage" in e.lower()), "sheetsage2_bf16.safetensors")
     return {
         "ace_ckpt": ace_ckpt,
-        "yue2_ckpt": yue2_ckpt,
         "sheetsage2": ss2,
         "all_ckpts": ckpts,
         "all_encoders": encs,
@@ -167,7 +164,6 @@ def _build_t2m_prompt(
 def _build_cover_prompt(
     *,
     ace_ckpt: str,
-    yue2_ckpt: str,
     sheetsage2: str,
     audio_filename: str,
     sheetsage_mode: str,
@@ -177,6 +173,7 @@ def _build_cover_prompt(
     duration: float,
     seed: int,
     steps: int,
+    sampler: str,
     out_format: str,
 ) -> dict[str, Any]:
     prefix = f"audio/{_sanitize_title(title)}"
@@ -184,10 +181,6 @@ def _build_cover_prompt(
         "1": {
             "class_type": "CheckpointLoaderSimple",
             "inputs": {"ckpt_name": ace_ckpt},
-        },
-        "26": {
-            "class_type": "CheckpointLoaderSimple",
-            "inputs": {"ckpt_name": yue2_ckpt},
         },
         "43": {
             "class_type": "AudioEncoderLoader",
@@ -218,46 +211,37 @@ def _build_cover_prompt(
                 "abc": ["41", 0],
             },
         },
-        "29": {
-            "class_type": "YuE2EncodeAceMusicFlashAudioCodes",
-            "inputs": {
-                "clip": ["26", 1],
-                "conditioning": ["7", 0],
-                "style": caption,
-                "lyrics": lyrics,
-            },
+        "8": {
+            "class_type": "EmptyAceMusicFlashLatentAudio",
+            "inputs": {"seconds": ["7", 1], "batch_size": 1},
         },
-        "25": {
-            "class_type": "EmptyYuE2LatentAudio",
-            "inputs": {"seconds": ["29", 1], "batch_size": 1},
-        },
-        "22": {
+        "9": {
             "class_type": "ConditioningZeroOut",
-            "inputs": {"conditioning": ["29", 0]},
+            "inputs": {"conditioning": ["7", 0]},
         },
-        "21": {
+        "10": {
             "class_type": "KSampler",
             "inputs": {
-                "model": ["26", 0],
+                "model": ["1", 0],
                 "seed": int(seed),
                 "steps": int(steps),
                 "cfg": 1.0,
-                "sampler_name": "dpm_2",
-                "scheduler": "sgm_uniform",
-                "positive": ["29", 0],
-                "negative": ["22", 0],
-                "latent_image": ["25", 0],
+                "sampler_name": sampler,
+                "scheduler": "simple",
+                "positive": ["7", 0],
+                "negative": ["9", 0],
+                "latent_image": ["8", 0],
                 "denoise": 1.0,
             },
         },
-        "24": {
+        "11": {
             "class_type": "VAEDecodeAudio",
-            "inputs": {"samples": ["21", 0], "vae": ["26", 2]},
+            "inputs": {"samples": ["10", 0], "vae": ["1", 2]},
         },
-        "28": {
+        "13": {
             "class_type": "SaveAudioAdvanced",
             "inputs": {
-                "audio": ["24", 0],
+                "audio": ["11", 0],
                 "filename_prefix": prefix,
                 "format": out_format,
                 "quality": "V0" if out_format == "mp3" else "16bit",
@@ -337,7 +321,8 @@ async def generate_cover(
     lyrics: str = Form(""),
     duration: float = Form(120.0),
     seed: int = Form(-1),
-    steps: int = Form(32),
+    steps: int = Form(15),
+    sampler: str = Form("ab3"),
     sheetsage_mode: str = Form("melody"),
     out_format: str = Form("flac"),
 ):
@@ -367,7 +352,6 @@ async def generate_cover(
     display_title = (title or "").strip() or os.path.splitext(audio_file.filename or "Cover")[0]
     graph = _build_cover_prompt(
         ace_ckpt=str(models["ace_ckpt"]),
-        yue2_ckpt=str(models["yue2_ckpt"]),
         sheetsage2=str(models["sheetsage2"]),
         audio_filename=comfy_name,
         sheetsage_mode="full" if sheetsage_mode == "full" else "melody",
@@ -377,6 +361,7 @@ async def generate_cover(
         duration=max(5.0, min(600.0, float(duration))),
         seed=seed,
         steps=max(4, min(100, int(steps))),
+        sampler="euler" if sampler == "euler" else "ab3",
         out_format=out_format if out_format in ("flac", "mp3", "opus") else "flac",
     )
     return await _submit_prompt(graph, mode="cover", title=display_title, seed=seed)
@@ -583,7 +568,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="tabs">
     <button class="tab active" data-tab="t2m">Tạo nhạc (T2M)</button>
-    <button class="tab" data-tab="cover">Cover (YuE2)</button>
+    <button class="tab" data-tab="cover">Cover (ACE Flash)</button>
   </div>
 
   <div class="card" id="panel-t2m">
@@ -651,15 +636,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div class="row">
         <div>
-          <label>Steps YuE2 (32 mặc định)</label>
-          <input type="number" name="steps" value="32" min="4" max="100">
+          <label>Steps ACE Flash (15 mặc định)</label>
+          <input type="number" name="steps" value="15" min="4" max="100">
         </div>
+        <div>
+          <label>Sampler</label>
+          <select name="sampler">
+            <option value="ab3" selected>ab3 (mặc định)</option>
+            <option value="euler">euler</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
         <div>
           <label>Seed (-1 = ngẫu nhiên)</label>
           <input type="number" name="seed" value="-1">
         </div>
-      </div>
-      <div class="row">
         <div>
           <label>Định dạng xuất</label>
           <select name="out_format">
