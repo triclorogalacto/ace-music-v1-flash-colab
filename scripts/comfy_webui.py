@@ -214,8 +214,8 @@ async def _detect_models() -> dict[str, Any]:
     except Exception:
         pass
     try:
-        info = await _comfy_get("/object_info/AceStudioGenerateMusic", timeout=10.0)
-        bridge_ready = "AceStudioGenerateMusic" in info
+        info = await _comfy_get("/object_info/AceStudioStreamingDiT", timeout=10.0)
+        bridge_ready = "AceStudioStreamingDiT" in info
     except Exception:
         pass
 
@@ -301,6 +301,7 @@ def _build_song_graph(
     seed: int,
     steps: int,
     sampler: str,
+    streaming: bool,
     use_abc: bool,
     out_format: str,
     mode: str,
@@ -309,6 +310,7 @@ def _build_song_graph(
     save_state_path: str,
 ) -> dict[str, Any]:
     prefix = f"audio/{_sanitize_title(title)}"
+    eff_sampler = sampler if sampler in ("midpoint", "ab3", "euler") else "midpoint"
     return {
         "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ace_ckpt}},
         "7": {
@@ -329,21 +331,16 @@ def _build_song_graph(
                 "abc": abc or "",
             },
         },
-        "8": {"class_type": "EmptyAceMusicFlashLatentAudio", "inputs": {"seconds": ["7", 1], "batch_size": 1}},
-        "9": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["7", 0]}},
         "10": {
-            "class_type": "KSampler",
+            "class_type": "AceStudioStreamingDiT",
             "inputs": {
                 "model": ["1", 0],
+                "conditioning": ["7", 0],
                 "seed": int(seed),
-                "steps": int(steps),
-                "cfg": 1.0,
-                "sampler_name": "euler" if sampler == "euler" else "ab3",
-                "scheduler": "simple",
-                "positive": ["7", 0],
-                "negative": ["9", 0],
-                "latent_image": ["8", 0],
-                "denoise": 1.0,
+                "steps": max(1, min(100, int(steps))),
+                "sampler": eff_sampler,
+                "streaming": bool(streaming),
+                "redo": 16,
             },
         },
         "11": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["10", 0], "vae": ["1", 2]}},
@@ -741,8 +738,9 @@ async def create_songs(
     upload_id: str = Form(""),
     duration: str = Form(""),
     seed: int = Form(-1),
-    steps: int = Form(15),
-    sampler: str = Form("ab3"),
+    steps: int = Form(16),
+    sampler: str = Form("midpoint"),
+    streaming: bool = Form(True),
     use_abc: bool = Form(True),
     out_format: str = Form("mp3"),
     batch: int = Form(1),
@@ -789,6 +787,7 @@ async def create_songs(
             seed=song_seed,
             steps=max(1, min(100, int(steps))),
             sampler=sampler,
+            streaming=bool(streaming),
             use_abc=bool(use_abc or is_cover),
             out_format=out_format,
             mode="generate",
@@ -812,6 +811,7 @@ async def create_songs(
             "seed": song_seed,
             "steps": int(steps),
             "sampler": sampler,
+            "streaming": bool(streaming),
             "out_format": out_format,
             "state_path": state_path,
             "has_codes": False,
@@ -842,8 +842,9 @@ async def retake_song(
     abc: str = Form(""),
     duration: str = Form(""),
     seed: int = Form(-1),
-    steps: int = Form(15),
-    sampler: str = Form("ab3"),
+    steps: int = Form(16),
+    sampler: str = Form("midpoint"),
+    streaming: bool = Form(True),
     out_format: str = Form("mp3"),
 ):
     parent = LIB["songs"].get(song_id)
@@ -879,6 +880,7 @@ async def retake_song(
         seed=new_seed,
         steps=max(1, min(100, int(steps))),
         sampler=sampler,
+        streaming=bool(streaming),
         use_abc=bool(eff_abc),
         out_format=out_format,
         mode="retake",
@@ -902,6 +904,7 @@ async def retake_song(
         "seed": new_seed,
         "steps": int(steps),
         "sampler": sampler,
+        "streaming": bool(streaming),
         "out_format": out_format,
         "state_path": state_path,
         "has_codes": False,
@@ -926,8 +929,9 @@ async def rerender_song(
     caption: str = Form(""),
     lyrics: str = Form(""),
     seed: int = Form(-1),
-    steps: int = Form(15),
-    sampler: str = Form("ab3"),
+    steps: int = Form(16),
+    sampler: str = Form("midpoint"),
+    streaming: bool = Form(True),
     out_format: str = Form("mp3"),
 ):
     parent = LIB["songs"].get(song_id)
@@ -959,6 +963,7 @@ async def rerender_song(
         seed=new_seed,
         steps=max(1, min(100, int(steps))),
         sampler=sampler,
+        streaming=bool(streaming),
         use_abc=bool(eff_abc),
         out_format=out_format,
         mode="rerender",
@@ -982,6 +987,7 @@ async def rerender_song(
         "seed": new_seed,
         "steps": int(steps),
         "sampler": sampler,
+        "streaming": bool(streaming),
         "out_format": out_format,
         "state_path": state_path,
         "has_codes": False,
@@ -1222,13 +1228,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="row3">
           <div>
-            <label>Steps (15)</label>
-            <input type="number" name="steps" value="15" min="1" max="100">
+            <label>Steps (16)</label>
+            <input type="number" name="steps" value="16" min="1" max="100">
           </div>
           <div>
             <label>Sampler</label>
             <select name="sampler">
-              <option value="ab3" selected>ab3</option>
+              <option value="midpoint" selected>midpoint (chính thức)</option>
+              <option value="ab3">ab3 (nhanh hơn)</option>
               <option value="euler">euler</option>
             </select>
           </div>
@@ -1242,13 +1249,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="row">
           <div>
+            <label>Chế độ DiT</label>
+            <select name="streaming" id="c-streaming">
+              <option value="true" selected>Streaming 768f (chính thức)</option>
+              <option value="false">Whole-song (toàn bài 1 lượt)</option>
+            </select>
+          </div>
+          <div>
             <label>Seed (-1 = ngẫu nhiên)</label>
             <input type="number" name="seed" value="-1">
           </div>
-          <div style="display:flex;align-items:flex-end;padding-bottom:6px">
-            <label class="check" style="margin:0"><input type="checkbox" name="use_abc" id="c-use-abc" checked> Dùng ABC Score</label>
-          </div>
         </div>
+        <label class="check"><input type="checkbox" name="use_abc" id="c-use-abc" checked> Dùng ABC Score</label>
 
         <button type="submit" class="btn">🚀 Tạo bài hát</button>
         <div class="msg" id="msg-create"></div>
@@ -1520,9 +1532,14 @@ function renderSongsList() {
         <summary>🛠️ Retake khúc sau / Rerender / Xem Plan &amp; ABC</summary>
         <form onsubmit="submitRetake(event, '${esc(s.id)}')" style="margin-top:8px">
           <div style="font-weight:700;font-size:13px;color:#93c5fd">🔁 Retake (giữ phần đầu 0s → X, sinh lại từ X trở đi)</div>
-          <div class="row">
+          <div class="row3">
             <div><label>Giữ tới giây (X)</label><input type="number" name="retake_at" value="${defCut}" min="0" max="595" step="1" required></div>
-            <div><label>Seed mới (-1 = random)</label><input type="number" name="seed" value="-1"></div>
+            <div><label>Steps</label><input type="number" name="steps" value="16" min="1" max="100"></div>
+            <div><label>Seed (-1)</label><input type="number" name="seed" value="-1"></div>
+          </div>
+          <div class="row">
+            <div><label>Chế độ DiT</label><select name="streaming"><option value="true" selected>Streaming 768f</option><option value="false">Whole-song</option></select></div>
+            <div><label>Sampler</label><select name="sampler"><option value="midpoint" selected>midpoint</option><option value="ab3">ab3</option><option value="euler">euler</option></select></div>
           </div>
           <label>Lời bài hát (có thể sửa lại câu ở đoạn cuối)</label>
           <textarea name="lyrics" class="lyrics" style="min-height:80px">${esc(s.lyrics)}</textarea>
@@ -1533,12 +1550,17 @@ function renderSongsList() {
         </form>
 
         <form onsubmit="submitRerender(event, '${esc(s.id)}')" style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px">
-          <div style="font-weight:700;font-size:13px;color:#fcd34d">🎨 Rerender (~1.5 phút — giữ nguyên giai điệu/nhịp, đổi giọng &amp; phối khí)</div>
+          <div style="font-weight:700;font-size:13px;color:#fcd34d">🎨 Rerender (giữ nguyên giai điệu/nhịp, render lại DiT — test nhanh Streaming 768f)</div>
           <label>Caption mới</label>
           <input type="text" name="caption" value="${esc(s.caption)}">
-          <div class="row">
-            <div><label>Seed (-1 = random)</label><input type="number" name="seed" value="-1"></div>
+          <div class="row3">
+            <div><label>Steps</label><input type="number" name="steps" value="16" min="1" max="100"></div>
+            <div><label>Sampler</label><select name="sampler"><option value="midpoint" selected>midpoint</option><option value="ab3">ab3</option><option value="euler">euler</option></select></div>
             <div><label>Xuất file</label><select name="out_format"><option value="mp3" selected>MP3</option><option value="flac">FLAC</option></select></div>
+          </div>
+          <div class="row">
+            <div><label>Chế độ DiT</label><select name="streaming"><option value="true" selected>Streaming 768f</option><option value="false">Whole-song</option></select></div>
+            <div><label>Seed (-1)</label><input type="number" name="seed" value="-1"></div>
           </div>
           <button type="submit" class="btn sec sm" style="margin-top:8px">🎨 Chạy Rerender</button>
         </form>
@@ -1551,12 +1573,13 @@ function renderSongsList() {
         </div>
       </details>` : '';
 
+    const ditTag = s.streaming === false ? 'whole' : '768f';
     return `<div class="item">
       <div class="head">
         <div class="title">${esc(s.title)}</div>
         <span class="badge ${cls}">${stMap[s.status] || s.status}</span>
       </div>
-      <div class="meta">${modeMap[s.mode] || s.mode}${retakeTag} · seed ${s.seed}${durInfo} · ${elapsed}s</div>
+      <div class="meta">${modeMap[s.mode] || s.mode}${retakeTag} · ${ditTag} ${esc(s.sampler || 'midpoint')} ${s.steps || 16}st · seed ${s.seed}${durInfo} · ${elapsed}s</div>
       ${audios}${err}${tools}
       <div class="actions">
         <button class="btn danger sm" onclick="deleteSong('${esc(s.id)}')">Xoá</button>

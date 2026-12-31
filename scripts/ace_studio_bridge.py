@@ -10,6 +10,8 @@ Provides:
   3. AceStudioPlanOnly      — generates Official-format YAML Plan (+ optional ABC) without DiT.
   4. AceStudioGenerateMusic — Official score_metas() + given_plan_prefix() + completed_abc_prefix()
                               + audio_codes persistence + Prefix Retake + Rerender.
+  5. AceStudioStreamingDiT  — Official 768-frame sliding-window DiT sampling (256-frame context,
+                              512-frame hop, 16-frame overlap blend, midpoint/ab3/euler) + whole-song option.
 """
 
 from __future__ import annotations
@@ -19,13 +21,16 @@ import math
 import os
 import pathlib
 import re
+import time
 from typing import Any
 
 import torch
 import yaml
 
 import comfy.model_management as mm
+import comfy.sample as comfy_sample
 import comfy.samplers as comfy_samplers
+import comfy.utils as comfy_utils
 from comfy.text_encoders import ace_music_flash as amf
 
 # ---------------------------------------------------------------------------
@@ -528,14 +533,249 @@ class AceStudioGenerateMusic:
         return (conditioning, float(seconds))
 
 
+# ---------------------------------------------------------------------------
+# 5) Official Streaming (768-frame Sliding-Window) & Whole-Song DiT Sampler
+# ---------------------------------------------------------------------------
+STREAM_CONTEXT = 256
+STREAM_HOP = 512
+STREAM_WINDOW = STREAM_CONTEXT + STREAM_HOP  # 768 frames = 30.72s
+
+
+def _build_stream_windows(total_frames: int, streaming: bool, redo: int = 16) -> list[tuple[int, int, int, int]]:
+    """Return list of (start, end, overlap, win_redo) matching official acemusic/timeline.py (fixed 768-frame windows)."""
+    if total_frames <= 0:
+        raise ValueError("audio_codes is empty")
+    if not streaming or total_frames <= STREAM_WINDOW:
+        return [(0, total_frames, 0, 0)]
+    windows: list[tuple[int, int, int, int]] = []
+    previous = 0
+    while previous < total_frames:
+        overlap = min(previous, STREAM_CONTEXT)
+        start = previous - overlap
+        end = min(total_frames, start + STREAM_WINDOW)
+        win_redo = min(overlap, max(0, int(redo))) if overlap > 0 else 0
+        windows.append((start, end, overlap, win_redo))
+        previous = end
+    return windows
+
+
+def _flow_sigmas(steps: int, shift: float = 1.0) -> torch.Tensor:
+    """Exact mirror of official acemusic/backend/pytorch/dit_sampling.py:euler_times."""
+    steps = max(1, int(steps))
+    u = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float32)
+    return (shift * u / (1.0 + (shift - 1.0) * u)).to(torch.float32)
+
+
+def _adams_bashforth_weights(nodes: list[float], start: float, end: float) -> list[float]:
+    """Two-point Gauss-Legendre quadrature weights matching official dit_sampling.py."""
+    middle, half = (start + end) / 2.0, (start - end) / 2.0
+    points = (middle - half / math.sqrt(3.0), middle + half / math.sqrt(3.0))
+
+    def basis(index: int, x: float) -> float:
+        value = 1.0
+        for other, node in enumerate(nodes):
+            if other != index:
+                value *= (x - node) / (nodes[index] - node)
+        return value
+
+    return [sum(basis(index, x) for x in points) / 2.0 for index in range(len(nodes))]
+
+
+@torch.no_grad()
+def _windowed_flow_sampler(
+    model_k,
+    noise_x: torch.Tensor,
+    sigmas: torch.Tensor,
+    extra_args: dict[str, Any] | None = None,
+    callback=None,
+    disable=None,
+    *,
+    solver_name: str = "midpoint",
+    ref_locked: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Official ACE-Music Flow ODE solver (midpoint / ab3 / euler) with locked-prefix continuation."""
+    extra_args = {} if extra_args is None else extra_args
+    device = noise_x.device
+    times = sigmas.tolist()
+    batch = noise_x.new_ones(noise_x.shape[0])
+    locked = 0 if ref_locked is None else int(ref_locked.shape[-1])
+    ref_dev = ref_locked.to(device=device, dtype=torch.float32) if locked > 0 else None
+    noise_locked = noise_x[:, :, :locked].float() if locked > 0 else None
+
+    eps = noise_x.float()
+    x0 = torch.zeros_like(eps)
+
+    def predict_velocity(cur_x0: torch.Tensor, cur_eps: torch.Tensor, t_val: float) -> torch.Tensor:
+        state = (1.0 - t_val) * cur_x0 + t_val * cur_eps
+        if locked > 0:
+            state = state.clone()
+            state[:, :, :locked] = (1.0 - t_val) * ref_dev + t_val * noise_locked
+        denoised = model_k(state, batch * float(t_val), **extra_args).float()
+        return (state - denoised) / float(t_val)
+
+    if solver_name == "midpoint":
+        for i in range(len(times) - 1):
+            t, end = times[i], times[i + 1]
+            if t == end:
+                continue
+            state = (1.0 - t) * x0 + t * eps
+            first = predict_velocity(x0, eps, t)
+            if callback is not None:
+                callback(dict(x=state, i=i, sigma=sigmas[i], sigma_hat=sigmas[i], denoised=state - t * first))
+            mid = (t + end) / 2.0
+            middle = predict_velocity(state - t * first, state + (1.0 - t) * first, mid)
+            x0 = state - t * middle
+            eps = state + (1.0 - t) * middle
+        return x0
+
+    if solver_name == "euler":
+        for i in range(len(times) - 1):
+            t, end = times[i], times[i + 1]
+            if t == end:
+                continue
+            state = (1.0 - t) * x0 + t * eps
+            vel = predict_velocity(x0, eps, t)
+            if callback is not None:
+                callback(dict(x=state, i=i, sigma=sigmas[i], sigma_hat=sigmas[i], denoised=state - t * vel))
+            x0 = state - t * vel
+            eps = state + (1.0 - t) * vel
+        return x0
+
+    # ab3 (exact mirror of official dit_sampling.py:ab3_sample)
+    history: list[tuple[float, torch.Tensor]] = []
+    for i in range(len(times) - 1):
+        t, end = times[i], times[i + 1]
+        if t == end:
+            continue
+        step = t - end
+        state = (1.0 - t) * x0 + t * eps
+        vel = predict_velocity(x0, eps, t)
+        if callback is not None:
+            callback(dict(x=state, i=i, sigma=sigmas[i], sigma_hat=sigmas[i], denoised=state - t * vel))
+        history = [(t, vel), *history[:2]]
+        if i == 0:
+            half = (state - t * vel, state + (1.0 - t) * vel)
+            inc = predict_velocity(half[0], half[1], t - step / 2.0)
+        else:
+            weights = _adams_bashforth_weights([node for node, _ in history], t, end)
+            inc = sum(w * v for w, (_, v) in zip(weights, history))
+        x0 = state - t * inc
+        eps = state + (1.0 - t) * inc
+    return x0
+
+
+class AceStudioStreamingDiT:
+    """Official 768-frame sliding-window (or whole-song) DiT sampler running natively on ComfyUI."""
+
+    CATEGORY = "ACE Studio"
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("samples",)
+    FUNCTION = "sample"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "conditioning": ("CONDITIONING",),
+                "seed": ("INT", {"default": 42, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
+                "steps": ("INT", {"default": 16, "min": 1, "max": 100}),
+                "sampler": (["midpoint", "ab3", "euler"], {"default": "midpoint"}),
+                "streaming": ("BOOLEAN", {"default": True}),
+                "redo": ("INT", {"default": 16, "min": 0, "max": 64}),
+            }
+        }
+
+    def sample(self, model, conditioning, seed, steps, sampler, streaming, redo):
+        full_codes = conditioning[0][1]["audio_codes"]
+        batch_size, total_frames = int(full_codes.shape[0]), int(full_codes.shape[-1])
+        windows = _build_stream_windows(total_frames, bool(streaming), int(redo))
+        shift = float(getattr(model.get_model_object("model_sampling"), "shift", 1.0))
+        sigmas = _flow_sigmas(int(steps), shift=shift)
+        pbar = comfy_utils.ProgressBar(len(windows))
+
+        mode_label = f"streaming 768f ({len(windows)} windows, redo={redo})" if (streaming and len(windows) > 1) else "whole-song"
+        print(
+            f"[ACE-Studio] DiT {mode_label} | {sampler.upper()} {steps} steps | total_frames={total_frames}",
+            flush=True,
+        )
+
+        acc: torch.Tensor | None = None
+        t_all = time.perf_counter()
+        for idx, (start, end, overlap, win_redo) in enumerate(windows):
+            mm.throw_exception_if_processing_interrupted()
+            t0 = time.perf_counter()
+            win_len = end - start
+            win_cond = []
+            for emb, meta_dict in conditioning:
+                d = dict(meta_dict)
+                d["audio_codes"] = meta_dict["audio_codes"][:, start:end].contiguous()
+                win_cond.append((emb, d))
+
+            ref_locked = None
+            if overlap > 0 and acc is not None:
+                locked = overlap - win_redo
+                if locked > 0:
+                    ref_locked = acc[:, :, start : start + locked].contiguous()
+
+            zero_latent = torch.zeros((batch_size, 128, win_len), dtype=torch.float32)
+            win_seed = (int(seed) + idx * 1009) & 0xFFFFFFFFFFFFFFFF
+            noise = comfy_sample.prepare_noise(zero_latent, win_seed)
+            sampler_obj = comfy_samplers.KSAMPLER(
+                _windowed_flow_sampler,
+                extra_options={"solver_name": sampler, "ref_locked": ref_locked},
+            )
+            result = comfy_sample.sample_custom(
+                model,
+                noise,
+                1.0,
+                sampler_obj,
+                sigmas,
+                win_cond,
+                [],
+                zero_latent,
+                disable_pbar=True,
+                seed=win_seed,
+            ).to(device="cpu", dtype=torch.float32)
+
+            if overlap > 0 and acc is not None:
+                ref = acc[:, :, start : start + overlap]
+                locked = overlap - win_redo
+                if locked > 0:
+                    result[:, :, :locked] = ref[:, :, :locked]
+                if win_redo > 0:
+                    blend = torch.linspace(0.0, 1.0, win_redo, dtype=torch.float32)[None, None, :]
+                    result[:, :, locked:overlap] = torch.lerp(
+                        ref[:, :, locked:overlap], result[:, :, locked:overlap], blend
+                    )
+                acc = torch.cat([acc[:, :, :start], result], dim=-1)
+            else:
+                acc = result
+
+            pbar.update(1)
+            print(
+                f"[ACE-Studio] DiT window {idx + 1}/{len(windows)} frames {start}–{end} ({win_len}f, "
+                f"{sampler.upper()} {steps} steps): {time.perf_counter() - t0:.2f}s",
+                flush=True,
+            )
+
+        print(
+            f"[ACE-Studio] DiT done ({mode_label}) in {time.perf_counter() - t_all:.2f}s",
+            flush=True,
+        )
+        return ({"samples": acc, "type": "audio", "downscale_ratio_temporal": 1920},)
+
+
 NODE_CLASS_MAPPINGS = {
     "AceStudioSaveText": AceStudioSaveText,
     "AceStudioPlanOnly": AceStudioPlanOnly,
     "AceStudioGenerateMusic": AceStudioGenerateMusic,
+    "AceStudioStreamingDiT": AceStudioStreamingDiT,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "AceStudioSaveText": "ACE Studio: Save Text",
     "AceStudioPlanOnly": "ACE Studio: Plan & ABC Only",
     "AceStudioGenerateMusic": "ACE Studio: Generate / Retake / Rerender",
+    "AceStudioStreamingDiT": "ACE Studio: Streaming / Whole-Song DiT",
 }
