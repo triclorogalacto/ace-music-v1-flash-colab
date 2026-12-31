@@ -348,7 +348,7 @@ async def generate_cover(
     seed: int = Form(-1),
     steps: int = Form(15),
     sampler: str = Form("ab3"),
-    sheetsage_mode: str = Form("melody"),
+    sheetsage_mode: str = Form("full"),
     out_format: str = Form("flac"),
 ):
     if seed < 0:
@@ -657,8 +657,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div>
           <label>SheetSage2 mode</label>
           <select name="sheetsage_mode">
-            <option value="melody" selected>melody (khuyên dùng Cover)</option>
-            <option value="full">full (giai điệu + hợp âm)</option>
+            <option value="full" selected>full (giai điệu + hợp âm — chuẩn ACE Flash)</option>
+            <option value="melody">melody (chỉ giai điệu)</option>
           </select>
         </div>
       </div>
