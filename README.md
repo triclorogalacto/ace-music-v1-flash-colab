@@ -11,7 +11,8 @@ Repository này chạy **bản chính thức** [`ACE-Music/ACE-Music-V1-Flash`](
 | Notebook | Môi trường | Tối ưu nổi bật |
 | --- | --- | --- |
 | [**ACE_Music_V1_Flash_Official_Kaggle.ipynb**](./ACE_Music_V1_Flash_Official_Kaggle.ipynb) [![Open In Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/triclorogalacto/ace-music-v1-flash-colab/blob/main/ACE_Music_V1_Flash_Official_Kaggle.ipynb) | **Kaggle (`GPU T4 x2` / `P100`)** | Tự chia **2 GPU**: `vLLM LM` trên `cuda:0` + `DiT` & `Audio Decoder` cùng nằm trên `cuda:1` (`--audio-device cuda:1`, tắt `take_turns`); lưu cache/model ở `/tmp`, xuất nhạc vào `/kaggle/working/outputs` |
-| [**ACE_Music_V1_Flash_Official_Colab.ipynb**](./ACE_Music_V1_Flash_Official_Colab.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/ACE_Music_V1_Flash_Official_Colab.ipynb) | **Google Colab (`T4` / `L4` / `A100`)** | Tự chỉnh theo VRAM: **T4 (15 GB)** → `int8`, `LOW_VRAM=1`, `SheetSage2` trên **CPU**; **L4/A100 (24 GB+)** → `bf16`, `LOW_VRAM=0`, `SheetSage2` trên **GPU**. Có form `# @param` chọn nhanh |
+| [**ACE_Music_V1_Flash_Official_Colab.ipynb**](./ACE_Music_V1_Flash_Official_Colab.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/ACE_Music_V1_Flash_Official_Colab.ipynb) | **Google Colab (`T4` / `L4` / `A100`)** | Tự chỉnh theo VRAM: **T4 (15 GB)** → `int8`, `LOW_VRAM=1`, `SheetSage2` trên **CPU**; **L4/A100 (24 GB+)** → `bf16`, `LOW_VRAM=0`, `SheetSage2` trên **GPU**. Có form `# @param` chọn `DIT_PRECISION` (**`amp_fp16`** / `bf16` / `raw_fp16`) |
+| [**ACE_Music_V1_Flash_ComfyUI_Colab.ipynb**](./ACE_Music_V1_Flash_ComfyUI_Colab.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/triclorogalacto/ace-music-v1-flash-colab/blob/main/ACE_Music_V1_Flash_ComfyUI_Colab.ipynb) | **Google Colab (`ComfyUI` + `AMP`)** | ComfyUI mới nhất hỗ trợ native `ACE Music V1 Flash` + `YuE2: Music Cover` (`Comfy-Org`), có tuỳ chọn `AMP_MODE` (`auto` / `amp_fp16` / `bf16` / `fp16_unet`) và Pinggy Tunnel |
 
 ## Tính năng chung
 
@@ -29,6 +30,7 @@ Repository này chạy **bản chính thức** [`ACE-Music/ACE-Music-V1-Flash`](
 .
 ├── ACE_Music_V1_Flash_Official_Kaggle.ipynb   # Notebook tối ưu Kaggle (GPU T4 x2 / P100)
 ├── ACE_Music_V1_Flash_Official_Colab.ipynb    # Notebook tối ưu Google Colab (T4 / L4 / A100)
+├── ACE_Music_V1_Flash_ComfyUI_Colab.ipynb     # Notebook ComfyUI + YuE2 Cover + tuỳ chọn AMP
 ├── scripts/
 │   └── acemusic_proxy.py                      # Reverse proxy thêm ô Tên bài hát + sửa Host header
 ├── README.md
